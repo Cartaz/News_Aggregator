@@ -1,1 +1,0 @@
-"""Pacchetto test_ui."""

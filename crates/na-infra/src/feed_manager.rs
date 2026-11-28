@@ -1,0 +1,934 @@
+//! Central feed catalog, two-speed persistence, bounded concurrent refresh,
+//! source epoch staleness protection, and domain events.
+
+use std::collections::{BTreeSet, HashMap};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use jiff::Timestamp;
+use na_core::constants::FeedDefaults;
+use na_core::error::FeedError;
+use na_core::feed_serializer::{deserialize_catalog_str, serialize_catalog};
+use na_core::models::{FeedItem, FeedSource, age_cutoff};
+use suite_platform::atomic_write_text;
+use tokio::sync::{Semaphore, broadcast};
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, error, info, warn};
+
+use crate::feed_fetcher::{FeedFetchResult, fetch_and_parse_resolved};
+use crate::http::HttpClient;
+
+#[derive(Debug, Clone)]
+pub enum FeedEvent {
+    FeedAdded {
+        source_id: String,
+        url: String,
+        title: String,
+    },
+    FeedRemoved {
+        source_id: String,
+        url: String,
+    },
+    FeedUpdated {
+        source_id: String,
+        title: String,
+        category: String,
+    },
+    ItemReadChanged {
+        source_id: String,
+        item_id: String,
+        read: bool,
+    },
+    FeedRefreshStarted {
+        source_id: String,
+        url: String,
+    },
+    FeedRefreshCompleted {
+        source_id: String,
+        url: String,
+        title: String,
+        new_count: usize,
+        total_count: usize,
+        not_modified: bool,
+    },
+    FeedRefreshFailed {
+        source_id: String,
+        error: String,
+    },
+    FeedRefreshCancelled {
+        source_id: String,
+        url: String,
+    },
+    NewItemsAvailable {
+        source_id: String,
+        source_title: String,
+        count: usize,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefreshAllReport {
+    pub success: usize,
+    pub failed: usize,
+    pub cancelled: usize,
+    pub errors: Vec<String>,
+}
+
+struct CatalogState {
+    /// Preserve insertion order identically to Python `dict[str, FeedSource]`.
+    order: Vec<String>,
+    sources: HashMap<String, FeedSource>,
+    source_epochs: HashMap<String, u64>,
+    next_source_epoch: u64,
+    max_items_per_feed: usize,
+    dirty_generation: u64,
+    persisted_generation: u64,
+    batch_depth: usize,
+    closed: bool,
+    flush_scheduled: bool,
+}
+
+impl CatalogState {
+    fn new() -> Self {
+        Self {
+            order: Vec::new(),
+            sources: HashMap::new(),
+            source_epochs: HashMap::new(),
+            next_source_epoch: 0,
+            max_items_per_feed: FeedDefaults::MAX_ITEMS_PER_FEED,
+            dirty_generation: 0,
+            persisted_generation: 0,
+            batch_depth: 0,
+            closed: false,
+            flush_scheduled: false,
+        }
+    }
+
+    fn allocate_epoch(&mut self) -> u64 {
+        self.next_source_epoch += 1;
+        self.next_source_epoch
+    }
+
+    fn is_current(&self, source_id: &str, epoch: u64) -> bool {
+        self.sources.contains_key(source_id)
+            && self.source_epochs.get(source_id).copied() == Some(epoch)
+    }
+
+    fn ordered_snapshot(&self) -> Vec<FeedSource> {
+        self.order
+            .iter()
+            .filter_map(|id| self.sources.get(id).cloned())
+            .collect()
+    }
+}
+
+pub struct FeedManager {
+    path: PathBuf,
+    http: Arc<dyn HttpClient>,
+    state: Mutex<CatalogState>,
+    write_lock: Mutex<()>,
+    flush_delay: Duration,
+    flush_cancel: CancellationToken,
+    events: broadcast::Sender<FeedEvent>,
+}
+
+impl FeedManager {
+    pub fn new(path: PathBuf, http: Arc<dyn HttpClient>) -> Arc<Self> {
+        Self::with_flush_delay(path, http, Duration::from_secs(2))
+    }
+
+    pub fn with_flush_delay(
+        path: PathBuf,
+        http: Arc<dyn HttpClient>,
+        flush_delay: Duration,
+    ) -> Arc<Self> {
+        let (events, _) = broadcast::channel(256);
+        let mgr = Arc::new(Self {
+            path,
+            http,
+            state: Mutex::new(CatalogState::new()),
+            write_lock: Mutex::new(()),
+            flush_delay,
+            flush_cancel: CancellationToken::new(),
+            events,
+        });
+        mgr.load();
+        mgr
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<FeedEvent> {
+        self.events.subscribe()
+    }
+
+    fn emit(&self, event: FeedEvent) {
+        let _ = self.events.send(event);
+    }
+
+    pub fn set_max_items_per_feed(&self, limit: usize) -> Result<(), FeedError> {
+        if !(1..=FeedDefaults::MAX_SUPPORTED_ITEMS_PER_FEED).contains(&limit) {
+            return Err(FeedError::Generic(
+                "Limite articoli per feed non valido".to_string(),
+            ));
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.max_items_per_feed = limit;
+        Ok(())
+    }
+
+    pub fn has_pending_changes(&self) -> bool {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.dirty_generation != st.persisted_generation
+    }
+
+    pub fn load(&self) {
+        if !self.path.exists() {
+            info!(
+                "File feed non trovato, raccolta vuota: {}",
+                self.path.display()
+            );
+            return;
+        }
+        let text = match fs::read_to_string(&self.path) {
+            Ok(t) => t,
+            Err(err) => {
+                warn!("File feed corrotto o non leggibile, raccolta invariata: {err}");
+                return;
+            }
+        };
+        let (sources, warnings) = deserialize_catalog_str(&text);
+        for w in warnings {
+            warn!("{w}");
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.order.clear();
+        st.sources.clear();
+        st.source_epochs.clear();
+        for src in sources {
+            let id = src.id();
+            if !st.sources.contains_key(&id) {
+                st.order.push(id.clone());
+            }
+            let epoch = st.allocate_epoch();
+            st.sources.insert(id.clone(), src);
+            st.source_epochs.insert(id, epoch);
+        }
+    }
+
+    fn persist_catalog(&self, catalog: &[FeedSource]) -> Result<(), FeedError> {
+        let json = serialize_catalog(catalog.iter())
+            .map_err(|e| FeedError::Generic(format!("Impossibile serializzare i feed: {e}")))?;
+        atomic_write_text(&self.path, &json)
+            .map_err(|e| FeedError::Generic(format!("Impossibile salvare i feed: {e}")))
+    }
+
+    /// Write any pending in-memory changes atomically to disk.
+    pub fn flush(&self) -> Result<(), FeedError> {
+        let _w = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (generation, catalog) = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.dirty_generation == st.persisted_generation {
+                return Ok(());
+            }
+            (st.dirty_generation, st.ordered_snapshot())
+        };
+        self.persist_catalog(&catalog)?;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.persisted_generation = st.persisted_generation.max(generation);
+        Ok(())
+    }
+
+    /// Force-persist the entire catalog now.
+    pub fn save(&self) -> Result<(), FeedError> {
+        let _w = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (generation, catalog) = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (st.dirty_generation, st.ordered_snapshot())
+        };
+        self.persist_catalog(&catalog)?;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.persisted_generation = st.persisted_generation.max(generation);
+        Ok(())
+    }
+
+    fn schedule_flush(self: &Arc<Self>) {
+        let should_spawn = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.closed
+                || st.batch_depth > 0
+                || st.flush_scheduled
+                || st.dirty_generation == st.persisted_generation
+            {
+                false
+            } else {
+                st.flush_scheduled = true;
+                true
+            }
+        };
+        if !should_spawn {
+            return;
+        }
+        let mgr = Arc::clone(self);
+        let delay = self.flush_delay;
+        let cancel = self.flush_cancel.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {},
+                    _ = tokio::time::sleep(delay) => {
+                        {
+                            let mut st = mgr.state.lock().unwrap_or_else(|e| e.into_inner());
+                            st.flush_scheduled = false;
+                        }
+                        if let Err(err) = mgr.flush() {
+                            error!("Salvataggio differito dei feed non riuscito: {err}");
+                        }
+                    }
+                }
+            });
+        } else {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.flush_scheduled = false;
+        }
+    }
+
+    /// Stop deferred timers and flush all pending changes synchronously.
+    pub fn close(&self) {
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.closed = true;
+            st.flush_scheduled = false;
+        }
+        self.flush_cancel.cancel();
+        if let Err(err) = self.flush() {
+            error!("Salvataggio finale dei feed non riuscito: {err}");
+        }
+    }
+
+    /// Transactional add: persists atomically before committing in memory.
+    pub fn add(&self, url: &str, title: &str) -> Result<FeedSource, FeedError> {
+        let normalized = url.trim();
+        if normalized.is_empty() {
+            return Err(FeedError::Generic("URL vuoto non valido".to_string()));
+        }
+
+        let _w = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (generation, mut candidate, source) = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.sources.values().any(|s| s.url == normalized) {
+                return Err(FeedError::Duplicate(normalized.to_string()));
+            }
+            let title_str = if title.is_empty() { normalized } else { title };
+            let source = FeedSource::new(normalized, title_str);
+            let mut cat = st.ordered_snapshot();
+            cat.push(source.clone());
+            (st.dirty_generation, cat, source)
+        };
+
+        self.persist_catalog(&candidate)?;
+        let source_id = source.id();
+        candidate.clear();
+
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.persisted_generation = st.persisted_generation.max(generation);
+            let epoch = st.allocate_epoch();
+            st.order.push(source_id.clone());
+            st.sources.insert(source_id.clone(), source.clone());
+            st.source_epochs.insert(source_id.clone(), epoch);
+        }
+
+        self.emit(FeedEvent::FeedAdded {
+            source_id: source_id.clone(),
+            url: source.url.clone(),
+            title: source.title.clone(),
+        });
+        info!("Feed aggiunto: {normalized}");
+        Ok(source)
+    }
+
+    /// Transactional remove: persists atomically before removing from memory.
+    pub fn remove(&self, source_id: &str) -> Result<(), FeedError> {
+        let _w = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (generation, candidate, removed_url) = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let removed = st
+                .sources
+                .get(source_id)
+                .ok_or_else(|| FeedError::NotFound(source_id.to_string()))?;
+            let cat: Vec<FeedSource> = st
+                .order
+                .iter()
+                .filter(|id| id.as_str() != source_id)
+                .filter_map(|id| st.sources.get(id).cloned())
+                .collect();
+            (st.dirty_generation, cat, removed.url.clone())
+        };
+
+        self.persist_catalog(&candidate)?;
+
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.persisted_generation = st.persisted_generation.max(generation);
+            st.sources.remove(source_id);
+            st.source_epochs.remove(source_id);
+            st.order.retain(|id| id != source_id);
+        }
+
+        self.emit(FeedEvent::FeedRemoved {
+            source_id: source_id.to_string(),
+            url: removed_url.clone(),
+        });
+        info!("Feed rimosso: {removed_url}");
+        Ok(())
+    }
+
+    /// Transactional metadata update (title + category): persists before committing.
+    pub fn update_feed(
+        &self,
+        source_id: &str,
+        title: &str,
+        category: &str,
+    ) -> Result<FeedSource, FeedError> {
+        let cleaned_title = title.trim();
+        let cleaned_category = category.trim();
+        if cleaned_title.is_empty() {
+            return Err(FeedError::Generic(
+                "Il nuovo titolo non può essere vuoto".to_string(),
+            ));
+        }
+
+        let _w = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (generation, mut candidate) = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.sources.contains_key(source_id) {
+                return Err(FeedError::NotFound(source_id.to_string()));
+            }
+            (st.dirty_generation, st.ordered_snapshot())
+        };
+
+        for src in &mut candidate {
+            if src.id() == source_id {
+                src.title = cleaned_title.to_string();
+                src.category = cleaned_category.to_string();
+            }
+        }
+        self.persist_catalog(&candidate)?;
+
+        let snapshot = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.persisted_generation = st.persisted_generation.max(generation);
+            // Re-read current source so concurrent refresh items are preserved!
+            let current = st
+                .sources
+                .get_mut(source_id)
+                .ok_or_else(|| FeedError::NotFound(source_id.to_string()))?;
+            current.title = cleaned_title.to_string();
+            current.category = cleaned_category.to_string();
+            current.clone()
+        };
+
+        self.emit(FeedEvent::FeedUpdated {
+            source_id: source_id.to_string(),
+            title: cleaned_title.to_string(),
+            category: cleaned_category.to_string(),
+        });
+        Ok(snapshot)
+    }
+
+    /// Mark an article as read in memory and schedule a debounced flush.
+    pub fn mark_read(self: &Arc<Self>, source_id: &str, item_id: &str) -> Result<(), FeedError> {
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let source = st
+                .sources
+                .get_mut(source_id)
+                .ok_or_else(|| FeedError::NotFound(source_id.to_string()))?;
+            if !source.mark_read(item_id) {
+                return Err(FeedError::Generic(format!(
+                    "Articolo non trovato: {item_id}"
+                )));
+            }
+            st.dirty_generation += 1;
+        }
+        self.schedule_flush();
+        self.emit(FeedEvent::ItemReadChanged {
+            source_id: source_id.to_string(),
+            item_id: item_id.to_string(),
+            read: true,
+        });
+        Ok(())
+    }
+
+    pub fn get(&self, source_id: &str) -> Result<FeedSource, FeedError> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.sources
+            .get(source_id)
+            .cloned()
+            .ok_or_else(|| FeedError::NotFound(source_id.to_string()))
+    }
+
+    pub fn get_all(&self) -> Vec<FeedSource> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.ordered_snapshot()
+    }
+
+    pub fn get_categories(&self) -> Vec<String> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let set: BTreeSet<String> = st
+            .sources
+            .values()
+            .filter(|s| !s.category.is_empty())
+            .map(|s| s.category.clone())
+            .collect();
+        set.into_iter().collect()
+    }
+
+    pub fn total_unread_count(&self, now: Timestamp) -> usize {
+        let cutoff = age_cutoff(now);
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.sources
+            .values()
+            .flat_map(|s| s.items.iter())
+            .filter(|it| !it.read && it.published >= cutoff)
+            .count()
+    }
+
+    pub fn get_items_for_feed(
+        &self,
+        source_id: &str,
+        limit: usize,
+        now: Timestamp,
+    ) -> Result<Vec<FeedItem>, FeedError> {
+        let cutoff = age_cutoff(now);
+        let mut items: Vec<FeedItem> = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let src = st
+                .sources
+                .get(source_id)
+                .ok_or_else(|| FeedError::NotFound(source_id.to_string()))?;
+            src.items
+                .iter()
+                .filter(|it| it.published >= cutoff)
+                .cloned()
+                .collect()
+        };
+        items.sort_by_key(|a| std::cmp::Reverse(a.published));
+        items.truncate(limit);
+        Ok(items)
+    }
+
+    pub fn get_items_by_category(
+        &self,
+        category: &str,
+        limit: usize,
+        now: Timestamp,
+    ) -> Vec<FeedItem> {
+        let cutoff = age_cutoff(now);
+        let mut items: Vec<FeedItem> = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.sources
+                .values()
+                .filter(|s| s.category == category)
+                .flat_map(|s| s.items.iter())
+                .filter(|it| it.published >= cutoff)
+                .cloned()
+                .collect()
+        };
+        items.sort_by_key(|a| std::cmp::Reverse(a.published));
+        items.truncate(limit);
+        items
+    }
+
+    pub fn get_all_items(&self, limit: usize, now: Timestamp) -> Vec<FeedItem> {
+        let cutoff = age_cutoff(now);
+        let mut items: Vec<FeedItem> = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.sources
+                .values()
+                .flat_map(|s| s.items.iter())
+                .filter(|it| it.published >= cutoff)
+                .cloned()
+                .collect()
+        };
+        items.sort_by_key(|a| std::cmp::Reverse(a.published));
+        items.truncate(limit);
+        items
+    }
+
+    async fn fetch_effective_url(
+        &self,
+        source: &mut FeedSource,
+        url: &str,
+        cancel: &CancellationToken,
+        now: Timestamp,
+    ) -> Result<FeedFetchResult, FeedError> {
+        let sid = source.id();
+        match fetch_and_parse_resolved(
+            self.http.as_ref(),
+            url,
+            &sid,
+            None,
+            &source.http_etag,
+            &source.http_last_modified,
+            cancel.clone(),
+            now,
+        )
+        .await
+        {
+            Ok(res) => Ok(res),
+            Err(FeedError::Cancelled) => Err(FeedError::Cancelled),
+            Err(err) => {
+                if (source.http_etag.is_empty() && source.http_last_modified.is_empty())
+                    || err.is_transient()
+                {
+                    return Err(err);
+                }
+                info!("Richiesta condizionale fallita per {url}; riprovo senza validator");
+                source.http_etag.clear();
+                source.http_last_modified.clear();
+                if cancel.is_cancelled() {
+                    return Err(FeedError::Cancelled);
+                }
+                fetch_and_parse_resolved(
+                    self.http.as_ref(),
+                    url,
+                    &sid,
+                    None,
+                    "",
+                    "",
+                    cancel.clone(),
+                    now,
+                )
+                .await
+            }
+        }
+    }
+
+    async fn fetch_source(
+        &self,
+        source: &mut FeedSource,
+        cancel: &CancellationToken,
+        now: Timestamp,
+    ) -> Result<FeedFetchResult, FeedError> {
+        let cached_url = source.resolved_feed_url.trim().to_string();
+        if !cached_url.is_empty() {
+            debug!("Uso feed cached per {}: {cached_url}", source.url);
+            match self
+                .fetch_effective_url(source, &cached_url, cancel, now)
+                .await
+            {
+                Ok(res) => return Ok(res),
+                Err(FeedError::Cancelled) => return Err(FeedError::Cancelled),
+                Err(err) => {
+                    if !err.invalidates_cached_url() {
+                        return Err(err);
+                    }
+                    info!(
+                        "Feed cached non più valido per {} ({err}); rifaccio discovery",
+                        source.url
+                    );
+                    source.resolved_feed_url.clear();
+                    source.http_etag.clear();
+                    source.http_last_modified.clear();
+                }
+            }
+        }
+        if cancel.is_cancelled() {
+            return Err(FeedError::Cancelled);
+        }
+        let original_url = source.url.clone();
+        self.fetch_effective_url(source, &original_url, cancel, now)
+            .await
+    }
+
+    fn store_fetch_metadata(source: &mut FeedSource, result: &FeedFetchResult) {
+        source.resolved_feed_url =
+            if !result.resolved_url.is_empty() && result.resolved_url != source.url {
+                result.resolved_url.clone()
+            } else {
+                String::new()
+            };
+        source.http_etag = result.etag.clone();
+        source.http_last_modified = result.last_modified.clone();
+    }
+
+    /// Refresh a single feed source asynchronously with cancellation & epoch guards.
+    pub async fn refresh(
+        self: &Arc<Self>,
+        source_id: &str,
+        cancel: CancellationToken,
+    ) -> Result<usize, FeedError> {
+        self.refresh_at(source_id, cancel, Timestamp::now()).await
+    }
+
+    pub async fn refresh_at(
+        self: &Arc<Self>,
+        source_id: &str,
+        cancel: CancellationToken,
+        now: Timestamp,
+    ) -> Result<usize, FeedError> {
+        if cancel.is_cancelled() {
+            return Err(FeedError::Cancelled);
+        }
+        let (mut source, epoch) = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let src = st
+                .sources
+                .get(source_id)
+                .cloned()
+                .ok_or_else(|| FeedError::NotFound(source_id.to_string()))?;
+            let ep = st.source_epochs.get(source_id).copied().unwrap_or(0);
+            (src, ep)
+        };
+
+        self.emit(FeedEvent::FeedRefreshStarted {
+            source_id: source_id.to_string(),
+            url: source.url.clone(),
+        });
+
+        let result = match self.fetch_source(&mut source, &cancel, now).await {
+            Ok(res) => res,
+            Err(FeedError::Cancelled) => {
+                self.emit(FeedEvent::FeedRefreshCancelled {
+                    source_id: source_id.to_string(),
+                    url: source.url.clone(),
+                });
+                return Err(FeedError::Cancelled);
+            }
+            Err(err) => {
+                let stale = {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.is_current(source_id, epoch) {
+                        if let Some(current) = st.sources.get_mut(source_id) {
+                            // `last_error` stays in memory only (does NOT mark dirty).
+                            current.last_error = err.to_string();
+                        }
+                        false
+                    } else {
+                        true
+                    }
+                };
+                if stale {
+                    self.emit(FeedEvent::FeedRefreshCancelled {
+                        source_id: source_id.to_string(),
+                        url: source.url.clone(),
+                    });
+                    return Err(FeedError::Cancelled);
+                }
+                self.emit(FeedEvent::FeedRefreshFailed {
+                    source_id: source_id.to_string(),
+                    error: err.to_string(),
+                });
+                error!("Refresh fallito per {}: {err}", source.url);
+                return Err(err);
+            }
+        };
+
+        if cancel.is_cancelled() {
+            self.emit(FeedEvent::FeedRefreshCancelled {
+                source_id: source_id.to_string(),
+                url: source.url.clone(),
+            });
+            return Err(FeedError::Cancelled);
+        }
+
+        let visible_items = if result.not_modified {
+            None
+        } else {
+            let cutoff = age_cutoff(now);
+            let limit = {
+                let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.max_items_per_feed
+            };
+            let mut filtered: Vec<FeedItem> = result
+                .items
+                .iter()
+                .filter(|it| it.published >= cutoff)
+                .cloned()
+                .collect();
+            filtered.sort_by_key(|a| std::cmp::Reverse(a.published));
+            filtered.truncate(limit);
+            Some(filtered)
+        };
+
+        let commit = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.is_current(source_id, epoch) {
+                None
+            } else if let Some(current) = st.sources.get_mut(source_id) {
+                let first_fetch = current.last_updated.is_none();
+                let (brand_new, changed) = if result.not_modified {
+                    let prev_meta = (
+                        current.resolved_feed_url.clone(),
+                        current.http_etag.clone(),
+                        current.http_last_modified.clone(),
+                    );
+                    Self::store_fetch_metadata(current, &result);
+                    current.last_updated = Some(now);
+                    current.last_error.clear();
+                    let meta_changed = prev_meta
+                        != (
+                            current.resolved_feed_url.clone(),
+                            current.http_etag.clone(),
+                            current.http_last_modified.clone(),
+                        );
+                    (Vec::new(), meta_changed)
+                } else {
+                    if current.title.is_empty() || current.title == current.url {
+                        current.title = result.title.clone();
+                    }
+                    Self::store_fetch_metadata(current, &result);
+                    let bn = current.replace_items(visible_items.unwrap_or_default(), now);
+                    (bn, true)
+                };
+                let committed_source = current.clone();
+                if changed {
+                    st.dirty_generation += 1;
+                }
+                Some((committed_source, brand_new, first_fetch))
+            } else {
+                None
+            }
+        };
+
+        let Some((committed_source, brand_new, first_fetch)) = commit else {
+            self.emit(FeedEvent::FeedRefreshCancelled {
+                source_id: source_id.to_string(),
+                url: source.url.clone(),
+            });
+            return Err(FeedError::Cancelled);
+        };
+
+        self.schedule_flush();
+
+        let new_count = brand_new.len();
+        self.emit(FeedEvent::FeedRefreshCompleted {
+            source_id: source_id.to_string(),
+            url: committed_source.url.clone(),
+            title: committed_source.title.clone(),
+            new_count,
+            total_count: committed_source.items.len(),
+            not_modified: result.not_modified,
+        });
+
+        if !brand_new.is_empty() && !first_fetch {
+            self.emit(FeedEvent::NewItemsAvailable {
+                source_id: source_id.to_string(),
+                source_title: if committed_source.title.is_empty() {
+                    committed_source.url.clone()
+                } else {
+                    committed_source.title.clone()
+                },
+                count: new_count,
+            });
+        }
+
+        if result.not_modified {
+            info!("Feed {} non modificato (HTTP 304)", committed_source.url);
+            Ok(0)
+        } else {
+            info!(
+                "Feed {} aggiornato: {} nuovi articoli",
+                committed_source.url, new_count
+            );
+            Ok(new_count)
+        }
+    }
+
+    /// Refresh all enabled sources concurrently (bounded to `REFRESH_MAX_WORKERS = 4`),
+    /// suppressing per-feed debounced writes and performing one single flush at the end.
+    pub async fn refresh_all<F>(
+        self: &Arc<Self>,
+        mut progress_cb: F,
+        cancel: CancellationToken,
+    ) -> RefreshAllReport
+    where
+        F: FnMut(&str, usize, usize),
+    {
+        let sources: Vec<FeedSource> = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.ordered_snapshot()
+                .into_iter()
+                .filter(|s| s.enabled)
+                .collect()
+        };
+        let total = sources.len();
+        if total == 0 {
+            return RefreshAllReport {
+                success: 0,
+                failed: 0,
+                cancelled: 0,
+                errors: Vec::new(),
+            };
+        }
+
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.batch_depth += 1;
+        }
+
+        let sem = Arc::new(Semaphore::new(FeedDefaults::REFRESH_MAX_WORKERS.min(total)));
+        let mut join_set = JoinSet::new();
+
+        for source in sources {
+            let mgr = Arc::clone(self);
+            let permit_sem = Arc::clone(&sem);
+            let token = cancel.clone();
+            let sid = source.id();
+            let url = source.url.clone();
+            join_set.spawn(async move {
+                if token.is_cancelled() {
+                    return (sid, url, Err(FeedError::Cancelled));
+                }
+                let _permit = match permit_sem.acquire_owned().await {
+                    Ok(p) => p,
+                    Err(_) => return (sid, url, Err(FeedError::Cancelled)),
+                };
+                let res = mgr.refresh(&sid, token).await;
+                (sid, url, res)
+            });
+        }
+
+        let mut success = 0usize;
+        let mut cancelled = 0usize;
+        let mut errors = Vec::new();
+        let mut completed = 0usize;
+
+        while let Some(joined) = join_set.join_next().await {
+            completed += 1;
+            match joined {
+                Ok((sid, url, res)) => {
+                    match res {
+                        Ok(_) => success += 1,
+                        Err(FeedError::Cancelled) => cancelled += 1,
+                        Err(err) => errors.push(format!("{url}: {err}")),
+                    }
+                    progress_cb(&sid, completed, total);
+                }
+                Err(join_err) => {
+                    errors.push(format!("Task refresh fallito: {join_err}"));
+                    progress_cb("", completed, total);
+                }
+            }
+        }
+
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.batch_depth = st.batch_depth.saturating_sub(1);
+        }
+        if let Err(err) = self.flush() {
+            error!("Salvataggio dei feed dopo l'aggiornamento non riuscito: {err}");
+        }
+
+        RefreshAllReport {
+            success,
+            failed: errors.len(),
+            cancelled,
+            errors,
+        }
+    }
+}

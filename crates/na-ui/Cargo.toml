@@ -1,0 +1,28 @@
+[package]
+name = "na-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native Rust Dark Neumorphism desktop UI for News Aggregator"
+
+[[bin]]
+name = "news-aggregator"
+path = "src/main.rs"
+
+[dependencies]
+arboard.workspace = true
+futures-util.workspace = true
+iced.workspace = true
+image.workspace = true
+jiff.workspace = true
+libc.workspace = true
+na-core.workspace = true
+na-infra.workspace = true
+resvg.workspace = true
+serde_json.workspace = true
+suite-dbus.workspace = true
+suite-ui.workspace = true
+tiny-skia.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true

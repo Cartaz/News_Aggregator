@@ -1,0 +1,97 @@
+//! News Aggregator — Native Rust Dark Neumorphism desktop application.
+//!
+//! Uses `iced::daemon` (`tiny-skia` on Wayland `wl_shm`) with bounded thread pools
+//! (`TOKIO_WORKER_THREADS=2`, `RAYON_NUM_THREADS=2`, `MALLOC_ARENA_MAX=2`) for
+//! minimal idle PSS (<= 28 MiB open, <= 14 MiB hidden in system tray).
+
+mod app;
+mod icons;
+mod widgets;
+
+use std::time::Instant;
+
+use app::{AppFlags, NewsApp};
+use jiff::Timestamp;
+use na_core::feed_parser::parse_feed_bytes;
+use na_core::feed_serializer::{deserialize_catalog_str, serialize_catalog};
+use na_core::models::FeedSource;
+use suite_ui::ThemeTokens;
+
+fn run_core_benchmark() {
+    let now = Timestamp::now();
+    let sample_items: String = (0..50)
+        .map(|i| {
+            format!(
+                "<item><title>Articolo {i} su &lt;b&gt;Rust&lt;/b&gt; e Wayland</title>\
+                 <link>https://example.com/news/{i}?utm_source=rss&amp;id={i}#top</link>\
+                 <guid>urn:bench:{i}</guid>\
+                 <description>&lt;p&gt;Sommario dettagliato con &lt;a href='x'&gt;HTML&lt;/a&gt; {i}.&lt;/p&gt;</description>\
+                 <pubDate>Sat, 28 Nov 2026 12:00:00 +0000</pubDate></item>"
+            )
+        })
+        .collect();
+    let rss = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><rss version=\"2.0\"><channel><title>Bench Feed</title>{sample_items}</channel></rss>"
+    )
+    .into_bytes();
+
+    let iterations = 1000usize;
+    let t0 = Instant::now();
+    let mut last_count = 0usize;
+    let mut last_json_bytes = 0usize;
+    for _ in 0..iterations {
+        let mut src = FeedSource::new("https://example.com/feed.xml", "Bench");
+        let (_, items) = parse_feed_bytes(&rss, &src.id(), &src.url, now).expect("valid bench rss");
+        src.replace_items(items, now);
+        let encoded = serialize_catalog(std::iter::once(&src)).expect("serialize bench");
+        let (decoded, _) = deserialize_catalog_str(&encoded);
+        last_count = decoded[0].items.len();
+        last_json_bytes = encoded.len();
+    }
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "RUST_CORE_PIPELINE_AVG_MS={:.4} (items={}, json_bytes={})",
+        elapsed_ms / (iterations as f64),
+        last_count,
+        last_json_bytes
+    );
+}
+
+fn main() -> iced::Result {
+    // Bound worker thread pools BEFORE iced/tokio/rayon initialize.
+    // SAFETY: invoked at the very beginning of `main()` before spawning any threads.
+    unsafe {
+        if std::env::var_os("TOKIO_WORKER_THREADS").is_none() {
+            std::env::set_var("TOKIO_WORKER_THREADS", "2");
+        }
+        if std::env::var_os("RAYON_NUM_THREADS").is_none() {
+            std::env::set_var("RAYON_NUM_THREADS", "2");
+        }
+        if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
+            std::env::set_var("MALLOC_ARENA_MAX", "2");
+        }
+    }
+
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--bench-core") {
+        run_core_benchmark();
+        return Ok(());
+    }
+
+    let flags = AppFlags {
+        autostart: !args.iter().any(|a| a == "--no-autostart"),
+        enable_tray: !args.iter().any(|a| a == "--no-tray"),
+        start_hidden: args.iter().any(|a| a == "--start-hidden"),
+    };
+
+    iced::daemon(NewsApp::title, NewsApp::update, NewsApp::view)
+        .subscription(NewsApp::subscription)
+        .theme(NewsApp::theme)
+        .default_font(iced::Font::with_name(ThemeTokens::FONT_NAME))
+        .settings(iced::Settings {
+            default_text_size: iced::Pixels(13.0),
+            default_font: iced::Font::with_name(ThemeTokens::FONT_NAME),
+            ..Default::default()
+        })
+        .run_with(move || NewsApp::new(flags))
+}
