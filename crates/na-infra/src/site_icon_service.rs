@@ -14,7 +14,7 @@ use na_core::feed_link_extractor::{
 };
 use na_core::models::FeedSource;
 use suite_platform::{atomic_write_bytes, ensure_dir_0700};
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 use url::Url;
@@ -30,7 +30,7 @@ pub struct SiteIconService {
     semaphore: Arc<Semaphore>,
     cancel: CancellationToken,
     known_paths: Mutex<HashMap<String, Option<PathBuf>>>,
-    in_flight: Mutex<HashMap<String, Arc<Notify>>>,
+    in_flight: Mutex<HashMap<String, watch::Receiver<bool>>>,
 }
 
 impl SiteIconService {
@@ -105,6 +105,14 @@ impl SiteIconService {
             .is_ok_and(|age| age < Duration::from_secs(FeedDefaults::ICON_MISS_TTL_SECONDS))
     }
 
+    pub fn is_recently_missed(&self, source: &FeedSource) -> bool {
+        let Some(origin) = origin_for_source(source) else {
+            return true;
+        };
+        let key = icon_cache_key(&origin);
+        self.miss_is_fresh(&key)
+    }
+
     /// Resolve and cache the favicon for `source` if not already cached or recently missed.
     /// Returns `Some(path)` on cache hit or successful download, `None` otherwise.
     pub async fn resolve_for_source(self: &Arc<Self>, source: &FeedSource) -> Option<PathBuf> {
@@ -120,32 +128,33 @@ impl SiteIconService {
             return None;
         }
 
-        let maybe_waiter = {
+        let (leader_tx, maybe_waiter) = {
             let mut guard = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = guard.get(&key) {
-                Some(Arc::clone(existing))
+                (None, Some(existing.clone()))
             } else {
-                guard.insert(key.clone(), Arc::new(Notify::new()));
-                None
+                let (tx, rx) = watch::channel(false);
+                guard.insert(key.clone(), rx);
+                (Some(tx), None)
             }
         };
 
-        if let Some(waiter) = maybe_waiter {
+        if let Some(mut waiter) = maybe_waiter {
             tokio::select! {
                 biased;
                 _ = self.cancel.cancelled() => return None,
-                _ = waiter.notified() => return self.cached_path(&key),
+                _ = waiter.wait_for(|done| *done) => return self.cached_path(&key),
             }
         }
 
         let result = self.resolve_origin(&key, &origin).await;
 
-        let waiter = {
+        {
             let mut guard = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-            guard.remove(&key)
-        };
-        if let Some(notify) = waiter {
-            notify.notify_waiters();
+            guard.remove(&key);
+        }
+        if let Some(tx) = leader_tx {
+            let _ = tx.send(true);
         }
 
         result
@@ -237,11 +246,7 @@ impl SiteIconService {
         }
 
         if !self.cancel.is_cancelled() {
-            let _ = fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(false)
-                .open(self.miss_path(key));
+            let _ = fs::write(self.miss_path(key), b"");
         }
         None
     }

@@ -483,6 +483,28 @@ async fn site_icon_service_concurrent_same_origin_waiters_both_receive_icon() {
     assert_eq!(mock.res_calls().len(), 2);
 }
 
+#[tokio::test]
+async fn site_icon_service_records_miss_marker_and_skips_repeat_fetches() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache_dir = dir.path().join("icons");
+    let mock = MockHttp::with_resource_handler(Box::new(|url| {
+        Err(FeedError::fetch(url, "HTTP 404", Some(404)))
+    }));
+
+    let service = SiteIconService::new(cache_dir, mock.clone());
+    let feed = FeedSource::new("https://no-icon.example/rss.xml", "No Icon");
+    assert!(!service.is_recently_missed(&feed));
+
+    assert!(service.resolve_for_source(&feed).await.is_none());
+    assert!(service.is_recently_missed(&feed));
+    let calls_after_first = mock.res_calls().len();
+    assert!(calls_after_first > 0);
+
+    // Subsequent resolution within TTL must do zero HTTP requests.
+    assert!(service.resolve_for_source(&feed).await.is_none());
+    assert_eq!(mock.res_calls().len(), calls_after_first);
+}
+
 // ---------------------------------------------------------------------------
 // 4. Diagnostics log tail & tray icon 64x64 ARGB32 badge
 // ---------------------------------------------------------------------------

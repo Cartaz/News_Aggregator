@@ -2,7 +2,7 @@
 //!
 //! Uses `iced::daemon` (`tiny-skia` on Wayland `wl_shm`) with bounded thread pools
 //! (`TOKIO_WORKER_THREADS=2`, `RAYON_NUM_THREADS=2`, `MALLOC_ARENA_MAX=2`) for
-//! minimal idle PSS (<= 28 MiB open, <= 14 MiB hidden in system tray).
+//! minimal idle PSS (<= 35 MiB open, <= 14 MiB hidden in system tray).
 
 mod app;
 mod icons;

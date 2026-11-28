@@ -23,7 +23,6 @@ use iced::{
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use na_core::constants::{AppMeta, UIConstraints};
-use na_core::error::FeedError;
 use na_core::models::{FeedItem, FeedSource};
 use na_core::refresh_state::{RefreshScope, RefreshState};
 use na_core::settings::Settings;
@@ -41,16 +40,14 @@ use na_infra::paths::AppPaths;
 use na_infra::settings_store::SettingsManager;
 use na_infra::site_icon_service::SiteIconService;
 use suite_dbus::DesktopNotifier;
-use suite_ui::{
-    NeuKind, NeuSurface, ThemeTokens, neu_inset, neu_raised_soft, neu_raised_strong, styles,
-};
+use suite_ui::{ThemeTokens, neu_inset, neu_raised_soft, neu_raised_strong, styles};
 use tokio::sync::mpsc as tokio_mpsc;
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info, warn};
+use tracing::{error, info};
 
 use crate::icons::{APP_ICON_SVG, AccentIconCache, build_window_icon};
 use crate::widgets::{
-    ACCENT_BORDER, ACCENT_LINE, LINE, TEXT_MUTED, divider_line, elide_right, font_bold, font_mono,
+    ACCENT_BORDER, ACCENT_LINE, TEXT_MUTED, divider_line, elide_right, font_bold, font_mono,
     font_regular, font_semibold, modal_surface, neu_btn, neu_icon_btn, neu_text_field, neu_toggle,
     scaled_px, toast_overlay,
 };
@@ -468,7 +465,9 @@ impl NewsApp {
                     Some(s)
                 }
                 None => {
-                    missing_icons.push(feed.clone());
+                    if !self.icon_svc.is_recently_missed(feed) {
+                        missing_icons.push(feed.clone());
+                    }
                     None
                 }
             };
@@ -819,11 +818,12 @@ impl NewsApp {
                     self.scope_id = row.identifier;
                     self.scope_title = row.title;
                     self.selected_source_row = idx;
-                    self.article_scroll_y = 0.0;
                     self.selected_article_id = None;
                     self.selected_article = None;
                     self.selected_article_source.clear();
-                    return self.sync_all();
+                    let sync_task = self.sync_all();
+                    let scroll_task = self.reset_article_scroll();
+                    return Task::batch([sync_task, scroll_task]);
                 }
                 Task::none()
             }
@@ -870,7 +870,7 @@ impl NewsApp {
                 self.search_query = q;
                 self.apply_article_filter();
                 self.restore_selected_article();
-                Task::none()
+                self.reset_article_scroll()
             }
 
             Message::ToggleUnreadOnly => {
@@ -878,16 +878,20 @@ impl NewsApp {
                 self.unread_only = next;
                 self.apply_article_filter();
                 self.restore_selected_article();
+                let scroll_task = self.reset_article_scroll();
                 match self.settings_mgr.update(|s| s.show_unread_only = next) {
                     Ok(updated) => {
                         self.settings = updated;
-                        Task::none()
+                        scroll_task
                     }
                     Err(err) => {
                         self.unread_only = self.settings.show_unread_only;
                         self.apply_article_filter();
                         self.restore_selected_article();
-                        self.show_toast("Filtro non salvato", err.to_string(), true)
+                        Task::batch([
+                            scroll_task,
+                            self.show_toast("Filtro non salvato", err.to_string(), true),
+                        ])
                     }
                 }
             }
@@ -1373,6 +1377,14 @@ impl NewsApp {
         {
             sel.read = true;
         }
+    }
+
+    fn reset_article_scroll(&mut self) -> Task<Message> {
+        self.article_scroll_y = 0.0;
+        scrollable::scroll_to(
+            self.article_scroll_id.clone(),
+            scrollable::AbsoluteOffset { x: 0.0, y: 0.0 },
+        )
     }
 
     fn ensure_article_row_visible(&mut self, row_idx: usize) -> Task<Message> {
@@ -2175,7 +2187,9 @@ impl NewsApp {
             // so 200-500 articles never bloat cosmic-text caches or layout time.
             const ROW_PITCH: f32 = 73.0;
             let total_rows = self.visible_articles.len();
-            let first = ((self.article_scroll_y / ROW_PITCH).floor() as usize).saturating_sub(2);
+            let max_scroll_y = (total_rows as f32 * ROW_PITCH - self.article_viewport_h).max(0.0);
+            let clamped_scroll_y = self.article_scroll_y.clamp(0.0, max_scroll_y);
+            let first = ((clamped_scroll_y / ROW_PITCH).floor() as usize).saturating_sub(2);
             let visible_slots = ((self.article_viewport_h / ROW_PITCH).ceil() as usize) + 5;
             let end = (first + visible_slots).min(total_rows);
             let start = first.min(end);
@@ -2920,10 +2934,4 @@ fn feed_event_stream(feed_mgr: Arc<FeedManager>) -> BoxStream<'static, Message> 
             }
         }
     }))
-}
-
-#[allow(dead_code)]
-fn _keep_imports(_: FeedError, _: NeuKind, _: NeuSurface<'_, Message>, _: Color) {
-    let _ = LINE;
-    warn!("unreachable");
 }
