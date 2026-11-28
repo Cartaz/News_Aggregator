@@ -1,0 +1,2937 @@
+//! Elm MVU `iced::daemon` application shell for News Aggregator.
+//!
+//! - Close-to-tray destroys the Wayland window (`window::close`) so idle tray PSS
+//!   drops below 14 MiB while keeping auto-refresh, tray badge, and D-Bus alerts alive.
+//! - Zero busy-polling timers: tray commands, feed events, and POSIX `SIGINT`/`SIGTERM`
+//!   all suspend on async channels/signals (0.0% idle CPU).
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use futures_util::stream::{self, BoxStream};
+use iced::alignment::{Horizontal, Vertical};
+use iced::keyboard::{self, Key, Modifiers};
+use iced::widget::{
+    Space, column, container, image as iced_image, mouse_area, row, scrollable, stack, text,
+    text_input,
+};
+use iced::{
+    Alignment, Background, Border, Color, Element, Length, Size, Subscription, Task, event, window,
+};
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
+use na_core::constants::{AppMeta, UIConstraints};
+use na_core::models::{FeedItem, FeedSource};
+use na_core::refresh_state::{RefreshScope, RefreshState};
+use na_core::settings::Settings;
+use na_core::view_models::{
+    ArticleRowData, ScopeKind, SourceRowData, filter_articles, format_relative_time,
+    normalize_user_url, previous_article_to_mark_read, viewport_text_scale,
+};
+use na_infra::desktop::{
+    TrayCommand, TrayService, create_notifier, notify_new_items, open_external_url,
+};
+use na_infra::diagnostics::read_log_tail;
+use na_infra::feed_manager::{FeedEvent, FeedManager, RefreshAllReport};
+use na_infra::http::ReqwestHttpClient;
+use na_infra::paths::AppPaths;
+use na_infra::settings_store::SettingsManager;
+use na_infra::site_icon_service::SiteIconService;
+use suite_dbus::DesktopNotifier;
+use suite_ui::{ThemeTokens, neu_inset, neu_raised_soft, neu_raised_strong, styles};
+use tokio::sync::mpsc as tokio_mpsc;
+use tokio_util::sync::CancellationToken;
+use tracing::{error, info};
+
+use crate::icons::{APP_ICON_SVG, AccentIconCache, build_window_icon};
+use crate::widgets::{
+    ACCENT_BORDER, ACCENT_LINE, TEXT_MUTED, divider_line, elide_right, font_bold, font_mono,
+    font_regular, font_semibold, modal_surface, neu_btn, neu_icon_btn, neu_text_field, neu_toggle,
+    scaled_px, toast_overlay,
+};
+
+#[derive(Debug, Clone)]
+pub struct AppFlags {
+    pub autostart: bool,
+    pub enable_tray: bool,
+    pub start_hidden: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum ModalState {
+    AddFeed {
+        url: String,
+        title: String,
+    },
+    EditFeed {
+        source_id: String,
+        title: String,
+        category: String,
+        url: String,
+    },
+    RemoveFeed {
+        source_id: String,
+        title: String,
+    },
+    Settings {
+        interval: i64,
+        auto_read: bool,
+        notify: bool,
+        close_to_tray: bool,
+        scale: f64,
+    },
+    LogViewer {
+        path: String,
+        text: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct ToastState {
+    title: String,
+    message: String,
+    is_error: bool,
+    generation: u64,
+}
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    WindowOpened(window::Id),
+    WindowResized(window::Id, Size),
+    CloseRequested(window::Id),
+    GeometrySettled(u64),
+
+    // Keyboard & mouse
+    KeyPressed(Key, Modifiers),
+    SidebarDragStart,
+    SidebarMouseMoved(f32),
+    SidebarDragEnd,
+    SidebarStepResize(i32),
+
+    // Navigation & selection
+    SelectSource(usize),
+    SelectArticle(usize),
+    ArticleListScrolled(scrollable::Viewport),
+    SearchChanged(String),
+    ToggleUnreadOnly,
+    OpenSelectedArticle,
+    MarkSelectedRead,
+
+    // Refresh
+    RefreshAll,
+    RefreshSelectedFeed,
+    AutoRefreshTick,
+    RelativeTimeTick,
+    RefreshAllCompleted(RefreshAllReport),
+    RefreshFeedCompleted(Result<usize, String>),
+
+    // Modals
+    OpenAddFeed,
+    OpenEditFeed,
+    OpenRemoveFeed,
+    OpenSettings,
+    OpenLog,
+    LogLoaded(String, String),
+    CloseModal,
+
+    // Modal inputs & submits
+    AddUrlChanged(String),
+    AddTitleChanged(String),
+    SubmitAddFeed,
+    AddFeedCompleted(Result<FeedSource, String>),
+
+    EditTitleChanged(String),
+    EditCategoryChanged(String),
+    SubmitEditFeed,
+    EditFeedCompleted(Result<FeedSource, String>),
+
+    SubmitRemoveFeed,
+    RemoveFeedCompleted(Result<(), String>),
+
+    SettingsIntervalChanged(i64),
+    SettingsToggleAutoRead,
+    SettingsToggleNotify,
+    SettingsToggleCloseToTray,
+    SettingsScaleDelta(f64),
+    SubmitSettings,
+    SettingsSaved(Result<Settings, String>),
+
+    CopyLog,
+
+    // Background events
+    FeedEventReceived(FeedEvent),
+    SiteIconResolved(String, PathBuf),
+    TrayCommandReceived(TrayCommand),
+    ToastExpired(u64),
+    HideToTray,
+    ForceQuit,
+    PosixSignal,
+}
+
+pub struct NewsApp {
+    paths: AppPaths,
+    settings_mgr: Arc<SettingsManager>,
+    settings: Settings,
+    feed_mgr: Arc<FeedManager>,
+    icon_svc: Arc<SiteIconService>,
+    notifier: DesktopNotifier,
+    tray: Option<TrayService>,
+    tray_rx: Arc<Mutex<Option<tokio_mpsc::UnboundedReceiver<TrayCommand>>>>,
+
+    main_window: Option<window::Id>,
+    window_size: Size,
+    geometry_gen: u64,
+
+    sidebar_width: f32,
+    sidebar_dragging: bool,
+    sidebar_drag_anchor_x: Option<f32>,
+    sidebar_drag_start_width: f32,
+
+    scope_kind: ScopeKind,
+    scope_id: String,
+    scope_title: String,
+    source_rows: Vec<SourceRowData>,
+    selected_source_row: usize,
+
+    all_articles: Vec<ArticleRowData>,
+    visible_articles: Vec<ArticleRowData>,
+    article_scroll_id: scrollable::Id,
+    article_scroll_y: f32,
+    article_viewport_h: f32,
+    selected_article_id: Option<String>,
+    selected_article: Option<FeedItem>,
+    selected_article_source: String,
+    search_query: String,
+    unread_only: bool,
+    search_input_id: text_input::Id,
+
+    refresh_state: RefreshState,
+    refresh_cancel: Option<CancellationToken>,
+
+    modal: Option<ModalState>,
+    modal_busy: bool,
+    toast: Option<ToastState>,
+    toast_gen: u64,
+
+    icons: AccentIconCache,
+    shutting_down: bool,
+    now_cache: Timestamp,
+}
+
+impl NewsApp {
+    pub fn new(flags: AppFlags) -> (Self, Task<Message>) {
+        let paths = AppPaths::from_xdg();
+        let _ = paths.ensure_user_dirs();
+        na_infra::diagnostics::init_logging(paths.log_file.clone());
+        info!("Avvio {} v{}", AppMeta::NAME, AppMeta::VERSION);
+
+        let settings_mgr = Arc::new(SettingsManager::new(paths.settings_file.clone()));
+        let settings = settings_mgr.snapshot();
+
+        let http: Arc<dyn na_infra::http::HttpClient> =
+            Arc::new(ReqwestHttpClient::new().unwrap_or_else(|e| {
+                error!("Errore inizializzazione client HTTP: {e}");
+                std::process::exit(1);
+            }));
+        let feed_mgr = FeedManager::new(paths.feeds_file.clone(), Arc::clone(&http));
+        let _ = feed_mgr.set_max_items_per_feed(settings.max_items_per_feed as usize);
+        let icon_svc = SiteIconService::new(paths.site_icon_cache_dir.clone(), http);
+        let notifier = create_notifier();
+
+        let (tray, tray_rx) = if flags.enable_tray {
+            let (t, rx) = TrayService::start(APP_ICON_SVG);
+            (Some(t), Some(rx))
+        } else {
+            (None, None)
+        };
+
+        let window_size = Size::new(settings.window_width as f32, settings.window_height as f32);
+        let sidebar_width = (settings.source_split_width as f32).clamp(
+            UIConstraints::SOURCE_LIST_MIN_WIDTH as f32,
+            UIConstraints::SOURCE_LIST_MAX_WIDTH as f32,
+        );
+
+        let mut app = Self {
+            paths,
+            settings_mgr,
+            unread_only: settings.show_unread_only,
+            settings,
+            feed_mgr,
+            icon_svc,
+            notifier,
+            tray,
+            tray_rx: Arc::new(Mutex::new(tray_rx)),
+            main_window: None,
+            window_size,
+            geometry_gen: 0,
+            sidebar_width,
+            sidebar_dragging: false,
+            sidebar_drag_anchor_x: None,
+            sidebar_drag_start_width: sidebar_width,
+            scope_kind: ScopeKind::All,
+            scope_id: String::new(),
+            scope_title: "Tutti gli articoli".to_string(),
+            source_rows: Vec::new(),
+            selected_source_row: 0,
+            all_articles: Vec::new(),
+            visible_articles: Vec::new(),
+            article_scroll_id: scrollable::Id::unique(),
+            article_scroll_y: 0.0,
+            article_viewport_h: 650.0,
+            selected_article_id: None,
+            selected_article: None,
+            selected_article_source: String::new(),
+            search_query: String::new(),
+            search_input_id: text_input::Id::unique(),
+            refresh_state: RefreshState::default(),
+            refresh_cancel: None,
+            modal: None,
+            modal_busy: false,
+            toast: None,
+            toast_gen: 0,
+            icons: AccentIconCache::new(),
+            shutting_down: false,
+            now_cache: Timestamp::now(),
+        };
+
+        let mut tasks = Vec::new();
+        let icon_tasks = app.sync_all();
+        tasks.push(icon_tasks);
+
+        if !flags.start_hidden {
+            let (_, open_task) = window::open(Self::window_settings(&app.settings));
+            tasks.push(open_task.map(Message::WindowOpened));
+        }
+
+        if flags.autostart {
+            tasks.push(app.start_refresh_all());
+        }
+
+        (app, Task::batch(tasks))
+    }
+
+    fn window_settings(settings: &Settings) -> window::Settings {
+        window::Settings {
+            size: Size::new(settings.window_width as f32, settings.window_height as f32),
+            min_size: Some(Size::new(
+                UIConstraints::WINDOW_MIN_WIDTH as f32,
+                UIConstraints::WINDOW_MIN_HEIGHT as f32,
+            )),
+            icon: build_window_icon(),
+            exit_on_close_request: false,
+            platform_specific: window::settings::PlatformSpecific {
+                application_id: AppMeta::NAME.to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    pub fn title(&self, _window: window::Id) -> String {
+        AppMeta::DISPLAY_NAME.to_string()
+    }
+
+    pub fn theme(&self, _window: window::Id) -> iced::Theme {
+        suite_ui::theme::app_theme()
+    }
+
+    fn font_scale(&self) -> f32 {
+        (self.settings.font_scale_factor as f32) * viewport_text_scale(self.window_size.width)
+    }
+
+    fn compact_layout(&self) -> bool {
+        self.window_size.width < 1180.0
+    }
+
+    fn dense_layout(&self) -> bool {
+        self.window_size.width < 1020.0
+    }
+
+    fn effective_sidebar_width(&self) -> f32 {
+        if self.dense_layout() {
+            210.0
+        } else if self.compact_layout() {
+            220.0
+        } else {
+            self.sidebar_width
+        }
+    }
+
+    fn sync_all(&mut self) -> Task<Message> {
+        self.now_cache = Timestamp::now();
+        let feeds = self.feed_mgr.get_all();
+        let categories = self.feed_mgr.get_categories();
+        let icon_task = self.rebuild_sources(&feeds, &categories);
+        self.reload_articles(&feeds);
+        self.restore_selected_article();
+        self.update_tray_badge();
+        icon_task
+    }
+
+    fn sync_navigation(&mut self) -> Task<Message> {
+        self.now_cache = Timestamp::now();
+        let feeds = self.feed_mgr.get_all();
+        let categories = self.feed_mgr.get_categories();
+        let icon_task = self.rebuild_sources(&feeds, &categories);
+        self.update_tray_badge();
+        icon_task
+    }
+
+    fn update_tray_badge(&mut self) {
+        let count = self.feed_mgr.total_unread_count(self.now_cache);
+        if let Some(tray) = self.tray.as_mut() {
+            tray.set_unread_count(count);
+        }
+    }
+
+    fn rebuild_sources(&mut self, feeds: &[FeedSource], categories: &[String]) -> Task<Message> {
+        match self.scope_kind {
+            ScopeKind::Feed => {
+                if let Some(f) = feeds.iter().find(|f| f.id() == self.scope_id) {
+                    self.scope_title = if f.title.is_empty() {
+                        f.url.clone()
+                    } else {
+                        f.title.clone()
+                    };
+                } else {
+                    self.scope_kind = ScopeKind::All;
+                    self.scope_id.clear();
+                }
+            }
+            ScopeKind::Category => {
+                if !categories.contains(&self.scope_id) {
+                    self.scope_kind = ScopeKind::All;
+                    self.scope_id.clear();
+                }
+            }
+            ScopeKind::All => {}
+        }
+        if self.scope_kind == ScopeKind::All {
+            self.scope_title = "Tutti gli articoli".to_string();
+        }
+
+        let mut unread_by_cat: HashMap<&str, usize> = HashMap::new();
+        for f in feeds {
+            if !f.category.is_empty() {
+                *unread_by_cat.entry(f.category.as_str()).or_insert(0) +=
+                    f.unread_count(self.now_cache);
+            }
+        }
+
+        let mut rows = Vec::with_capacity(1 + categories.len() + feeds.len());
+        rows.push(SourceRowData {
+            kind: ScopeKind::All,
+            identifier: String::new(),
+            title: "Tutti gli articoli".to_string(),
+            unread_count: self.feed_mgr.total_unread_count(self.now_cache),
+            selected: self.scope_kind == ScopeKind::All,
+            status: String::new(),
+            error: String::new(),
+            first_feed: false,
+            icon_path: None,
+        });
+
+        for cat in categories {
+            rows.push(SourceRowData {
+                kind: ScopeKind::Category,
+                identifier: cat.clone(),
+                title: cat.clone(),
+                unread_count: unread_by_cat.get(cat.as_str()).copied().unwrap_or(0),
+                selected: self.scope_kind == ScopeKind::Category && self.scope_id == *cat,
+                status: String::new(),
+                error: String::new(),
+                first_feed: false,
+                icon_path: None,
+            });
+        }
+
+        let mut missing_icons: Vec<FeedSource> = Vec::new();
+        let local_tz = TimeZone::system();
+        for (idx, feed) in feeds.iter().enumerate() {
+            let status = match feed.last_updated {
+                Some(ts) => {
+                    let z = ts.to_zoned(local_tz.clone());
+                    format!("Aggiornato {}", z.strftime("%d/%m %H:%M"))
+                }
+                None => "Mai aggiornato".to_string(),
+            };
+            let cached_path = self.icon_svc.cached_icon_for(feed);
+            let icon_path = match cached_path {
+                Some(p) => {
+                    let s = p.display().to_string();
+                    self.icons.ensure_favicon(&s);
+                    Some(s)
+                }
+                None => {
+                    if !self.icon_svc.is_recently_missed(feed) {
+                        missing_icons.push(feed.clone());
+                    }
+                    None
+                }
+            };
+            let fid = feed.id();
+            rows.push(SourceRowData {
+                kind: ScopeKind::Feed,
+                identifier: fid.clone(),
+                title: if feed.title.is_empty() {
+                    feed.url.clone()
+                } else {
+                    feed.title.clone()
+                },
+                unread_count: feed.unread_count(self.now_cache),
+                selected: self.scope_kind == ScopeKind::Feed && self.scope_id == fid,
+                status,
+                error: feed.last_error.clone(),
+                first_feed: idx == 0,
+                icon_path,
+            });
+        }
+
+        let selected = rows
+            .iter()
+            .position(|r| r.kind == self.scope_kind && r.identifier == self.scope_id)
+            .unwrap_or(0);
+        self.source_rows = rows;
+        self.selected_source_row = selected;
+
+        if missing_icons.is_empty() {
+            return Task::none();
+        }
+
+        let svc = Arc::clone(&self.icon_svc);
+        Task::batch(missing_icons.into_iter().map(move |feed| {
+            let s = Arc::clone(&svc);
+            let sid = feed.id();
+            Task::perform(
+                async move { (sid, s.resolve_for_source(&feed).await) },
+                |(id, opt)| match opt {
+                    Some(path) => Message::SiteIconResolved(id, path),
+                    None => Message::RelativeTimeTick,
+                },
+            )
+        }))
+    }
+
+    fn reload_articles(&mut self, feeds: &[FeedSource]) {
+        let titles: HashMap<String, String> = feeds
+            .iter()
+            .map(|f| {
+                (
+                    f.id(),
+                    if f.title.is_empty() {
+                        f.url.clone()
+                    } else {
+                        f.title.clone()
+                    },
+                )
+            })
+            .collect();
+        let items = match self.scope_kind {
+            ScopeKind::All => self.feed_mgr.get_all_items(500, self.now_cache),
+            ScopeKind::Category => {
+                self.feed_mgr
+                    .get_items_by_category(&self.scope_id, 500, self.now_cache)
+            }
+            ScopeKind::Feed => self
+                .feed_mgr
+                .get_items_for_feed(&self.scope_id, 500, self.now_cache)
+                .unwrap_or_default(),
+        };
+
+        self.all_articles = items
+            .into_iter()
+            .map(|item| {
+                let source_title = titles
+                    .get(&item.source_id)
+                    .cloned()
+                    .unwrap_or_else(|| item.source_id.clone());
+                ArticleRowData { item, source_title }
+            })
+            .collect();
+
+        self.apply_article_filter();
+    }
+
+    fn apply_article_filter(&mut self) {
+        self.visible_articles =
+            filter_articles(&self.all_articles, &self.search_query, self.unread_only);
+    }
+
+    fn restore_selected_article(&mut self) {
+        let Some(ref sel_id) = self.selected_article_id else {
+            self.selected_article = None;
+            self.selected_article_source.clear();
+            return;
+        };
+        if let Some(row) = self.visible_articles.iter().find(|r| r.item.id == *sel_id) {
+            self.selected_article = Some(row.item.clone());
+            self.selected_article_source = row.source_title.clone();
+        } else {
+            self.selected_article = None;
+            self.selected_article_source.clear();
+        }
+    }
+
+    fn selected_article_row(&self) -> Option<usize> {
+        let sel_id = self.selected_article_id.as_deref()?;
+        self.visible_articles
+            .iter()
+            .position(|r| r.item.id == sel_id)
+    }
+
+    fn selected_source_row_data(&self) -> Option<&SourceRowData> {
+        self.source_rows.get(self.selected_source_row)
+    }
+
+    fn show_toast(
+        &mut self,
+        title: impl Into<String>,
+        message: impl Into<String>,
+        is_error: bool,
+    ) -> Task<Message> {
+        self.toast_gen += 1;
+        let gen_id = self.toast_gen;
+        self.toast = Some(ToastState {
+            title: title.into(),
+            message: message.into(),
+            is_error,
+            generation: gen_id,
+        });
+        Task::perform(
+            async move {
+                tokio::time::sleep(Duration::from_millis(3600)).await;
+                gen_id
+            },
+            Message::ToastExpired,
+        )
+    }
+
+    fn start_refresh_all(&mut self) -> Task<Message> {
+        if self.shutting_down || self.refresh_state.active {
+            return Task::none();
+        }
+        let total = self
+            .feed_mgr
+            .get_all()
+            .into_iter()
+            .filter(|s| s.enabled)
+            .count();
+        self.refresh_state.begin(RefreshScope::All, total, "");
+        let cancel = CancellationToken::new();
+        self.refresh_cancel = Some(cancel.clone());
+        let mgr = Arc::clone(&self.feed_mgr);
+        Task::perform(
+            async move { mgr.refresh_all(|_, _, _| {}, cancel).await },
+            Message::RefreshAllCompleted,
+        )
+    }
+
+    fn start_refresh_feed(&mut self, source_id: String) -> Task<Message> {
+        if self.shutting_down || self.refresh_state.active {
+            return Task::none();
+        }
+        self.refresh_state
+            .begin(RefreshScope::Feed, 1, source_id.clone());
+        let cancel = CancellationToken::new();
+        self.refresh_cancel = Some(cancel.clone());
+        let mgr = Arc::clone(&self.feed_mgr);
+        Task::perform(
+            async move {
+                mgr.refresh(&source_id, cancel)
+                    .await
+                    .map_err(|e| e.to_string())
+            },
+            Message::RefreshFeedCompleted,
+        )
+    }
+
+    fn persist_geometry_now(&mut self) {
+        let w = (self.window_size.width.round() as i32).clamp(
+            UIConstraints::WINDOW_MIN_WIDTH,
+            UIConstraints::WINDOW_MAX_DIMENSION,
+        );
+        let h = (self.window_size.height.round() as i32).clamp(
+            UIConstraints::WINDOW_MIN_HEIGHT,
+            UIConstraints::WINDOW_MAX_DIMENSION,
+        );
+        if w == self.settings.window_width && h == self.settings.window_height {
+            return;
+        }
+        if let Ok(updated) = self.settings_mgr.update(|s| {
+            s.window_width = w;
+            s.window_height = h;
+        }) {
+            self.settings = updated;
+        }
+    }
+
+    fn begin_shutdown(&mut self) -> Task<Message> {
+        if self.shutting_down {
+            return iced::exit();
+        }
+        self.shutting_down = true;
+        self.persist_geometry_now();
+        if let Some(cancel) = self.refresh_cancel.take() {
+            cancel.cancel();
+        }
+        self.icon_svc.shutdown();
+        self.feed_mgr.close();
+        if let Some(tray) = self.tray.as_mut() {
+            tray.shutdown();
+        }
+        info!("Shutdown pulito completato");
+        iced::exit()
+    }
+
+    pub fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::WindowOpened(id) => {
+                self.main_window = Some(id);
+                Task::none()
+            }
+            Message::WindowResized(id, size) => {
+                if self.main_window == Some(id) && size.width >= 200.0 && size.height >= 200.0 {
+                    self.window_size = size;
+                    self.geometry_gen += 1;
+                    let gen_id = self.geometry_gen;
+                    return Task::perform(
+                        async move {
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            gen_id
+                        },
+                        Message::GeometrySettled,
+                    );
+                }
+                Task::none()
+            }
+            Message::GeometrySettled(gen_id) => {
+                if gen_id == self.geometry_gen && !self.shutting_down {
+                    self.persist_geometry_now();
+                }
+                Task::none()
+            }
+            Message::CloseRequested(id) => {
+                self.persist_geometry_now();
+                let tray_ok = self.tray.as_ref().is_some_and(TrayService::is_available);
+                if self.settings.close_to_tray && tray_ok && !self.shutting_down {
+                    self.main_window = None;
+                    return window::close(id);
+                }
+                self.begin_shutdown()
+            }
+            Message::HideToTray => {
+                let tray_ok = self.tray.as_ref().is_some_and(TrayService::is_available);
+                if !tray_ok {
+                    return self.show_toast(
+                        "Tray non disponibile",
+                        "La finestra resta aperta su questo desktop.",
+                        true,
+                    );
+                }
+                self.persist_geometry_now();
+                if let Some(id) = self.main_window.take() {
+                    return window::close(id);
+                }
+                Task::none()
+            }
+            Message::ForceQuit | Message::PosixSignal => self.begin_shutdown(),
+
+            Message::TrayCommandReceived(cmd) => match cmd {
+                TrayCommand::ShowWindow => {
+                    let sync_task = self.sync_all();
+                    if let Some(id) = self.main_window {
+                        Task::batch([sync_task, window::gain_focus(id)])
+                    } else {
+                        let (_, open_task) = window::open(Self::window_settings(&self.settings));
+                        Task::batch([sync_task, open_task.map(Message::WindowOpened)])
+                    }
+                }
+                TrayCommand::RefreshAll => {
+                    if self.refresh_state.active {
+                        self.show_toast(
+                            "Aggiornamento non avviato",
+                            "Un aggiornamento è già in corso.",
+                            true,
+                        )
+                    } else {
+                        self.start_refresh_all()
+                    }
+                }
+                TrayCommand::Quit => self.begin_shutdown(),
+            },
+
+            Message::KeyPressed(key, modifiers) => self.handle_key_pressed(key, modifiers),
+
+            Message::SidebarDragStart => {
+                self.sidebar_dragging = true;
+                self.sidebar_drag_anchor_x = None;
+                self.sidebar_drag_start_width = self.sidebar_width;
+                Task::none()
+            }
+            Message::SidebarMouseMoved(x) => {
+                if self.sidebar_dragging {
+                    let anchor = *self.sidebar_drag_anchor_x.get_or_insert(x);
+                    let delta = x - anchor;
+                    self.sidebar_width = (self.sidebar_drag_start_width + delta).clamp(
+                        UIConstraints::SOURCE_LIST_MIN_WIDTH as f32,
+                        UIConstraints::SOURCE_LIST_MAX_WIDTH as f32,
+                    );
+                }
+                Task::none()
+            }
+            Message::SidebarDragEnd => {
+                if self.sidebar_dragging {
+                    self.sidebar_dragging = false;
+                    self.sidebar_drag_anchor_x = None;
+                    let w = (self.sidebar_width.round() as i32).clamp(
+                        UIConstraints::SOURCE_LIST_MIN_WIDTH,
+                        UIConstraints::SOURCE_LIST_MAX_WIDTH,
+                    );
+                    if let Err(err) = self.settings_mgr.update(|s| s.source_split_width = w) {
+                        return self.show_toast(
+                            "Larghezza sidebar non salvata",
+                            err.to_string(),
+                            true,
+                        );
+                    }
+                    self.settings.source_split_width = w;
+                }
+                Task::none()
+            }
+            Message::SidebarStepResize(delta) => {
+                let w = ((self.sidebar_width.round() as i32) + delta).clamp(
+                    UIConstraints::SOURCE_LIST_MIN_WIDTH,
+                    UIConstraints::SOURCE_LIST_MAX_WIDTH,
+                );
+                self.sidebar_width = w as f32;
+                if let Ok(updated) = self.settings_mgr.update(|s| s.source_split_width = w) {
+                    self.settings = updated;
+                }
+                Task::none()
+            }
+
+            Message::SelectSource(idx) => {
+                if let Some(row) = self.source_rows.get(idx).cloned() {
+                    self.scope_kind = row.kind;
+                    self.scope_id = row.identifier;
+                    self.scope_title = row.title;
+                    self.selected_source_row = idx;
+                    self.selected_article_id = None;
+                    self.selected_article = None;
+                    self.selected_article_source.clear();
+                    let sync_task = self.sync_all();
+                    let scroll_task = self.reset_article_scroll();
+                    return Task::batch([sync_task, scroll_task]);
+                }
+                Task::none()
+            }
+
+            Message::ArticleListScrolled(vp) => {
+                self.article_scroll_y = vp.absolute_offset().y.max(0.0);
+                let h = vp.bounds().height;
+                if h > 50.0 {
+                    self.article_viewport_h = h;
+                }
+                Task::none()
+            }
+
+            Message::SelectArticle(idx) => {
+                let Some(row) = self.visible_articles.get(idx).cloned() else {
+                    return Task::none();
+                };
+                if self.selected_article_id.as_deref() == Some(row.item.id.as_str()) {
+                    return Task::none();
+                }
+                // Invariant #3: mark PREVIOUSLY open unread article read only on deliberate switch.
+                let prev_to_mark = previous_article_to_mark_read(
+                    self.selected_article.as_ref(),
+                    &row.item.id,
+                    self.settings.mark_read_on_select,
+                )
+                .map(|(s, i)| (s.to_string(), i.to_string()));
+
+                self.selected_article_id = Some(row.item.id.clone());
+                self.selected_article = Some(row.item);
+                self.selected_article_source = row.source_title;
+
+                if let Some((src_id, item_id)) = prev_to_mark {
+                    if let Err(err) = self.feed_mgr.mark_read(&src_id, &item_id) {
+                        return self.show_toast("Stato non aggiornato", err.to_string(), true);
+                    }
+                    self.apply_read_in_place(&item_id);
+                    return self.sync_navigation();
+                }
+                Task::none()
+            }
+
+            Message::SearchChanged(q) => {
+                self.search_query = q;
+                self.apply_article_filter();
+                self.restore_selected_article();
+                self.reset_article_scroll()
+            }
+
+            Message::ToggleUnreadOnly => {
+                let next = !self.unread_only;
+                self.unread_only = next;
+                self.apply_article_filter();
+                self.restore_selected_article();
+                let scroll_task = self.reset_article_scroll();
+                match self.settings_mgr.update(|s| s.show_unread_only = next) {
+                    Ok(updated) => {
+                        self.settings = updated;
+                        scroll_task
+                    }
+                    Err(err) => {
+                        self.unread_only = self.settings.show_unread_only;
+                        self.apply_article_filter();
+                        self.restore_selected_article();
+                        Task::batch([
+                            scroll_task,
+                            self.show_toast("Filtro non salvato", err.to_string(), true),
+                        ])
+                    }
+                }
+            }
+
+            Message::OpenSelectedArticle => {
+                if let Some(item) = &self.selected_article
+                    && !item.link.is_empty()
+                    && let Err(err) = open_external_url(&item.link)
+                {
+                    return self.show_toast("Link non aperto", err, true);
+                }
+                Task::none()
+            }
+
+            Message::MarkSelectedRead => {
+                let Some(item) = self.selected_article.clone() else {
+                    return Task::none();
+                };
+                if item.read {
+                    return Task::none();
+                }
+                if let Err(err) = self.feed_mgr.mark_read(&item.source_id, &item.id) {
+                    return self.show_toast("Stato non aggiornato", err.to_string(), true);
+                }
+                self.apply_read_in_place(&item.id);
+                self.sync_navigation()
+            }
+
+            Message::RefreshAll => {
+                if self.refresh_state.active {
+                    return self.show_toast(
+                        "Aggiornamento non avviato",
+                        "Un aggiornamento è già in corso.",
+                        true,
+                    );
+                }
+                self.start_refresh_all()
+            }
+
+            Message::RefreshSelectedFeed => {
+                let Some(row) = self.selected_source_row_data() else {
+                    return Task::none();
+                };
+                if row.kind != ScopeKind::Feed {
+                    return Task::none();
+                }
+                if self.refresh_state.active {
+                    return self.show_toast(
+                        "Aggiornamento non avviato",
+                        "Un aggiornamento è già in corso.",
+                        true,
+                    );
+                }
+                let sid = row.identifier.clone();
+                self.start_refresh_feed(sid)
+            }
+
+            Message::AutoRefreshTick => {
+                if self.shutting_down || self.refresh_state.active {
+                    return Task::none();
+                }
+                info!("Auto-refresh triggered");
+                self.start_refresh_all()
+            }
+
+            Message::RelativeTimeTick => {
+                self.now_cache = Timestamp::now();
+                Task::none()
+            }
+
+            Message::RefreshAllCompleted(report) => {
+                self.refresh_state.finish();
+                self.refresh_cancel = None;
+                let sync_task = self.sync_all();
+                let title = if report.failed > 0 {
+                    "Aggiornamento completato con errori"
+                } else {
+                    "Aggiornamento completato"
+                };
+                let body = if report.failed > 0 {
+                    format!("{} riusciti, {} falliti", report.success, report.failed)
+                } else {
+                    format!("{} feed aggiornati", report.success)
+                };
+                let toast_task = self.show_toast(title, body, report.failed > 0);
+                Task::batch([sync_task, toast_task])
+            }
+
+            Message::RefreshFeedCompleted(res) => {
+                self.refresh_state.progress(1, Some(1));
+                self.refresh_state.finish();
+                self.refresh_cancel = None;
+                let sync_task = self.sync_all();
+                if let Err(err) = res {
+                    let toast_task = self.show_toast("Aggiornamento feed fallito", err, true);
+                    return Task::batch([sync_task, toast_task]);
+                }
+                sync_task
+            }
+
+            // Modals
+            Message::OpenAddFeed => {
+                self.modal_busy = false;
+                self.modal = Some(ModalState::AddFeed {
+                    url: String::new(),
+                    title: String::new(),
+                });
+                Task::none()
+            }
+            Message::OpenEditFeed => {
+                let Some(row) = self.selected_source_row_data() else {
+                    return Task::none();
+                };
+                if row.kind != ScopeKind::Feed {
+                    return Task::none();
+                }
+                let Ok(feed) = self.feed_mgr.get(&row.identifier) else {
+                    return Task::none();
+                };
+                self.modal_busy = false;
+                self.modal = Some(ModalState::EditFeed {
+                    source_id: feed.id(),
+                    title: feed.title,
+                    category: feed.category,
+                    url: feed.url,
+                });
+                Task::none()
+            }
+            Message::OpenRemoveFeed => {
+                let Some((source_id, title)) = self
+                    .selected_source_row_data()
+                    .filter(|r| r.kind == ScopeKind::Feed)
+                    .map(|r| (r.identifier.clone(), r.title.clone()))
+                else {
+                    return Task::none();
+                };
+                self.modal_busy = false;
+                self.modal = Some(ModalState::RemoveFeed { source_id, title });
+                Task::none()
+            }
+            Message::OpenSettings => {
+                self.modal_busy = false;
+                self.modal = Some(ModalState::Settings {
+                    interval: self.settings.refresh_interval_minutes,
+                    auto_read: self.settings.mark_read_on_select,
+                    notify: self.settings.notify_new_items,
+                    close_to_tray: self.settings.close_to_tray,
+                    scale: self.settings.font_scale_factor,
+                });
+                Task::none()
+            }
+            Message::OpenLog => {
+                let log_path = self.paths.log_file.clone();
+                self.modal_busy = false;
+                self.modal = Some(ModalState::LogViewer {
+                    path: log_path.display().to_string(),
+                    text: "Caricamento log…".to_string(),
+                });
+                Task::perform(
+                    async move {
+                        let tail = read_log_tail(&log_path, 300);
+                        (tail.path, tail.lines.join("\n"))
+                    },
+                    |(p, t)| Message::LogLoaded(p, t),
+                )
+            }
+            Message::LogLoaded(path, text) => {
+                if matches!(self.modal, Some(ModalState::LogViewer { .. })) {
+                    self.modal = Some(ModalState::LogViewer { path, text });
+                }
+                Task::none()
+            }
+            Message::CloseModal => {
+                if !self.modal_busy {
+                    self.modal = None;
+                }
+                Task::none()
+            }
+
+            // Add Feed
+            Message::AddUrlChanged(v) => {
+                if let Some(ModalState::AddFeed { url, .. }) = &mut self.modal {
+                    *url = v;
+                }
+                Task::none()
+            }
+            Message::AddTitleChanged(v) => {
+                if let Some(ModalState::AddFeed { title, .. }) = &mut self.modal {
+                    *title = v;
+                }
+                Task::none()
+            }
+            Message::SubmitAddFeed => {
+                let Some(ModalState::AddFeed { url, title }) = self.modal.clone() else {
+                    return Task::none();
+                };
+                if self.modal_busy {
+                    return Task::none();
+                }
+                let normalized = match normalize_user_url(&url) {
+                    Ok(u) => u,
+                    Err(err) => return self.show_toast("Feed non aggiunto", err, true),
+                };
+                self.modal_busy = true;
+                let mgr = Arc::clone(&self.feed_mgr);
+                let title_trim = title.trim().to_string();
+                Task::perform(
+                    async move { mgr.add(&normalized, &title_trim).map_err(|e| e.to_string()) },
+                    Message::AddFeedCompleted,
+                )
+            }
+            Message::AddFeedCompleted(res) => {
+                self.modal_busy = false;
+                match res {
+                    Ok(source) => {
+                        self.modal = None;
+                        self.scope_kind = ScopeKind::Feed;
+                        self.scope_id = source.id();
+                        self.scope_title = if source.title.is_empty() {
+                            source.url.clone()
+                        } else {
+                            source.title.clone()
+                        };
+                        self.selected_article_id = None;
+                        let sync_task = self.sync_all();
+                        let (refresh_task, msg) = if !self.refresh_state.active {
+                            (
+                                self.start_refresh_feed(source.id()),
+                                "Il primo aggiornamento è stato avviato.",
+                            )
+                        } else {
+                            (
+                                Task::none(),
+                                "Feed salvato; un altro aggiornamento è già in corso.",
+                            )
+                        };
+                        let toast_task = self.show_toast("Feed aggiunto", msg, false);
+                        Task::batch([sync_task, refresh_task, toast_task])
+                    }
+                    Err(err) => self.show_toast("Feed non aggiunto", err, true),
+                }
+            }
+
+            // Edit Feed
+            Message::EditTitleChanged(v) => {
+                if let Some(ModalState::EditFeed { title, .. }) = &mut self.modal {
+                    *title = v;
+                }
+                Task::none()
+            }
+            Message::EditCategoryChanged(v) => {
+                if let Some(ModalState::EditFeed { category, .. }) = &mut self.modal {
+                    *category = v;
+                }
+                Task::none()
+            }
+            Message::SubmitEditFeed => {
+                let Some(ModalState::EditFeed {
+                    source_id,
+                    title,
+                    category,
+                    ..
+                }) = self.modal.clone()
+                else {
+                    return Task::none();
+                };
+                if self.modal_busy {
+                    return Task::none();
+                }
+                self.modal_busy = true;
+                let mgr = Arc::clone(&self.feed_mgr);
+                Task::perform(
+                    async move {
+                        mgr.update_feed(&source_id, &title, &category)
+                            .map_err(|e| e.to_string())
+                    },
+                    Message::EditFeedCompleted,
+                )
+            }
+            Message::EditFeedCompleted(res) => {
+                self.modal_busy = false;
+                match res {
+                    Ok(_) => {
+                        self.modal = None;
+                        let sync_task = self.sync_all();
+                        let toast_task = self.show_toast("Feed aggiornato", "", false);
+                        Task::batch([sync_task, toast_task])
+                    }
+                    Err(err) => self.show_toast("Modifica non salvata", err, true),
+                }
+            }
+
+            // Remove Feed
+            Message::SubmitRemoveFeed => {
+                let Some(ModalState::RemoveFeed { source_id, .. }) = self.modal.clone() else {
+                    return Task::none();
+                };
+                if self.modal_busy {
+                    return Task::none();
+                }
+                self.modal_busy = true;
+                let mgr = Arc::clone(&self.feed_mgr);
+                Task::perform(
+                    async move { mgr.remove(&source_id).map_err(|e| e.to_string()) },
+                    Message::RemoveFeedCompleted,
+                )
+            }
+            Message::RemoveFeedCompleted(res) => {
+                self.modal_busy = false;
+                match res {
+                    Ok(()) => {
+                        self.modal = None;
+                        let sync_task = self.sync_all();
+                        let toast_task = self.show_toast("Feed rimosso", "", false);
+                        Task::batch([sync_task, toast_task])
+                    }
+                    Err(err) => self.show_toast("Feed non rimosso", err, true),
+                }
+            }
+
+            // Settings modal
+            Message::SettingsIntervalChanged(val) => {
+                if let Some(ModalState::Settings { interval, .. }) = &mut self.modal {
+                    *interval = val;
+                }
+                Task::none()
+            }
+            Message::SettingsToggleAutoRead => {
+                if let Some(ModalState::Settings { auto_read, .. }) = &mut self.modal {
+                    *auto_read = !*auto_read;
+                }
+                Task::none()
+            }
+            Message::SettingsToggleNotify => {
+                if let Some(ModalState::Settings { notify, .. }) = &mut self.modal {
+                    *notify = !*notify;
+                }
+                Task::none()
+            }
+            Message::SettingsToggleCloseToTray => {
+                if let Some(ModalState::Settings { close_to_tray, .. }) = &mut self.modal {
+                    *close_to_tray = !*close_to_tray;
+                }
+                Task::none()
+            }
+            Message::SettingsScaleDelta(delta) => {
+                if let Some(ModalState::Settings { scale, .. }) = &mut self.modal {
+                    *scale = ((*scale + delta) * 100.0).round() / 100.0;
+                    *scale = scale.clamp(0.75, 1.5);
+                }
+                Task::none()
+            }
+            Message::SubmitSettings => {
+                let Some(ModalState::Settings {
+                    interval,
+                    auto_read,
+                    notify,
+                    close_to_tray,
+                    scale,
+                }) = self.modal.clone()
+                else {
+                    return Task::none();
+                };
+                if self.modal_busy {
+                    return Task::none();
+                }
+                self.modal_busy = true;
+                let mgr = Arc::clone(&self.settings_mgr);
+                Task::perform(
+                    async move {
+                        mgr.update(|s| {
+                            s.refresh_interval_minutes = interval;
+                            s.mark_read_on_select = auto_read;
+                            s.notify_new_items = notify;
+                            s.close_to_tray = close_to_tray;
+                            s.font_scale_factor = scale;
+                        })
+                        .map_err(|e| e.to_string())
+                    },
+                    Message::SettingsSaved,
+                )
+            }
+            Message::SettingsSaved(res) => {
+                self.modal_busy = false;
+                match res {
+                    Ok(updated) => {
+                        let _ = self
+                            .feed_mgr
+                            .set_max_items_per_feed(updated.max_items_per_feed as usize);
+                        self.settings = updated;
+                        self.modal = None;
+                        self.show_toast("Impostazioni salvate", "", false)
+                    }
+                    Err(err) => self.show_toast("Impostazioni non salvate", err, true),
+                }
+            }
+
+            Message::CopyLog => {
+                let text = match &self.modal {
+                    Some(ModalState::LogViewer { text, .. }) => text.clone(),
+                    _ => return Task::none(),
+                };
+                let ok = arboard::Clipboard::new()
+                    .and_then(|mut cb| cb.set_text(text))
+                    .is_ok();
+                if ok {
+                    self.show_toast("Log copiato", "", false)
+                } else {
+                    self.show_toast("Copia non riuscita", "Appunti non disponibili", true)
+                }
+            }
+
+            Message::FeedEventReceived(ev) => match ev {
+                FeedEvent::FeedRefreshStarted { source_id, .. } => {
+                    self.refresh_state.feed_started(&source_id);
+                    Task::none()
+                }
+                FeedEvent::FeedRefreshCompleted { source_id, .. }
+                | FeedEvent::FeedRefreshFailed { source_id, .. }
+                | FeedEvent::FeedRefreshCancelled { source_id, .. } => {
+                    self.refresh_state.feed_finished(&source_id);
+                    if self.refresh_state.scope == RefreshScope::All {
+                        let next = self.refresh_state.current + 1;
+                        self.refresh_state.progress(next, None);
+                    }
+                    self.sync_navigation()
+                }
+                FeedEvent::NewItemsAvailable {
+                    source_title,
+                    count,
+                    ..
+                } => {
+                    let nav = self.sync_navigation();
+                    if self.settings.notify_new_items && count > 0 {
+                        let notifier = self.notifier.clone();
+                        let notify_task = Task::perform(
+                            async move {
+                                notify_new_items(&notifier, count, &source_title).await;
+                            },
+                            |()| Message::RelativeTimeTick,
+                        );
+                        return Task::batch([nav, notify_task]);
+                    }
+                    nav
+                }
+                FeedEvent::ItemReadChanged { item_id, .. } => {
+                    self.apply_read_in_place(&item_id);
+                    self.sync_navigation()
+                }
+                FeedEvent::FeedAdded { .. }
+                | FeedEvent::FeedRemoved { .. }
+                | FeedEvent::FeedUpdated { .. } => self.sync_navigation(),
+            },
+
+            Message::SiteIconResolved(source_id, path) => {
+                let path_str = path.display().to_string();
+                self.icons.ensure_favicon(&path_str);
+                for row in &mut self.source_rows {
+                    if row.kind == ScopeKind::Feed && row.identifier == source_id {
+                        row.icon_path = Some(path_str.clone());
+                    }
+                }
+                Task::none()
+            }
+
+            Message::ToastExpired(gen_id) => {
+                if self.toast.as_ref().is_some_and(|t| t.generation == gen_id) {
+                    self.toast = None;
+                }
+                Task::none()
+            }
+        }
+    }
+
+    fn apply_read_in_place(&mut self, item_id: &str) {
+        for list in [&mut self.all_articles, &mut self.visible_articles] {
+            if let Some(row) = list.iter_mut().find(|r| r.item.id == item_id) {
+                row.item.read = true;
+            }
+        }
+        if let Some(sel) = &mut self.selected_article
+            && sel.id == item_id
+        {
+            sel.read = true;
+        }
+    }
+
+    fn reset_article_scroll(&mut self) -> Task<Message> {
+        self.article_scroll_y = 0.0;
+        scrollable::scroll_to(
+            self.article_scroll_id.clone(),
+            scrollable::AbsoluteOffset { x: 0.0, y: 0.0 },
+        )
+    }
+
+    fn ensure_article_row_visible(&mut self, row_idx: usize) -> Task<Message> {
+        const ROW_PITCH: f32 = 73.0;
+        let row_top = row_idx as f32 * ROW_PITCH;
+        let row_bottom = row_top + ROW_PITCH;
+        let view_top = self.article_scroll_y;
+        let view_bottom = view_top + self.article_viewport_h;
+
+        let target_y = if row_top < view_top {
+            Some(row_top)
+        } else if row_bottom > view_bottom {
+            Some((row_bottom - self.article_viewport_h).max(0.0))
+        } else {
+            None
+        };
+
+        if let Some(y) = target_y {
+            self.article_scroll_y = y;
+            scrollable::scroll_to(
+                self.article_scroll_id.clone(),
+                scrollable::AbsoluteOffset { x: 0.0, y },
+            )
+        } else {
+            Task::none()
+        }
+    }
+
+    fn handle_key_pressed(&mut self, key: Key, modifiers: Modifiers) -> Task<Message> {
+        let ctrl = modifiers.control();
+        let shift = modifiers.shift();
+
+        // Ctrl+Q always quits (even when a modal is open, matching Main.qml:47)
+        if ctrl
+            && let Key::Character(ref c) = key
+            && c.eq_ignore_ascii_case("q")
+        {
+            return self.update(Message::ForceQuit);
+        }
+
+        if self.modal.is_some() {
+            if matches!(key, Key::Named(keyboard::key::Named::Escape)) {
+                return self.update(Message::CloseModal);
+            }
+            return Task::none();
+        }
+
+        if ctrl && let Key::Character(ref c) = key {
+            match c.to_ascii_lowercase().as_str() {
+                "f" => return text_input::focus(self.search_input_id.clone()),
+                "n" => return self.update(Message::OpenAddFeed),
+                "r" if shift => return self.update(Message::RefreshSelectedFeed),
+                "r" => return self.update(Message::RefreshAll),
+                "d" => return self.update(Message::OpenRemoveFeed),
+                "o" => return self.update(Message::OpenSelectedArticle),
+                "m" => return self.update(Message::MarkSelectedRead),
+                "h" => return self.update(Message::HideToTray),
+                _ => {}
+            }
+        }
+
+        match key {
+            Key::Named(keyboard::key::Named::ArrowUp) => {
+                if !self.visible_articles.is_empty() {
+                    let next = self
+                        .selected_article_row()
+                        .map(|r| r.saturating_sub(1))
+                        .unwrap_or(0);
+                    let select_task = self.update(Message::SelectArticle(next));
+                    let scroll_task = self.ensure_article_row_visible(next);
+                    return Task::batch([select_task, scroll_task]);
+                }
+            }
+            Key::Named(keyboard::key::Named::ArrowDown) => {
+                if !self.visible_articles.is_empty() {
+                    let last = self.visible_articles.len() - 1;
+                    let next = self
+                        .selected_article_row()
+                        .map(|r| (r + 1).min(last))
+                        .unwrap_or(0);
+                    let select_task = self.update(Message::SelectArticle(next));
+                    let scroll_task = self.ensure_article_row_visible(next);
+                    return Task::batch([select_task, scroll_task]);
+                }
+            }
+            Key::Named(keyboard::key::Named::ArrowLeft) if modifiers.alt() => {
+                return self.update(Message::SidebarStepResize(-16));
+            }
+            Key::Named(keyboard::key::Named::ArrowRight) if modifiers.alt() => {
+                return self.update(Message::SidebarStepResize(16));
+            }
+            _ => {}
+        }
+
+        Task::none()
+    }
+
+    pub fn subscription(&self) -> Subscription<Message> {
+        let mut subs = vec![
+            window::close_requests().map(Message::CloseRequested),
+            event::listen_with(|ev, _status, id| match ev {
+                iced::Event::Window(window::Event::Resized(size)) => {
+                    Some(Message::WindowResized(id, size))
+                }
+                iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+                    Some(Message::KeyPressed(key, modifiers))
+                }
+                iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
+                    Some(Message::SidebarMouseMoved(position.x))
+                }
+                iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+                    iced::mouse::Button::Left,
+                )) => Some(Message::SidebarDragEnd),
+                _ => None,
+            }),
+            Subscription::run(posix_signal_stream),
+            Subscription::run_with_id(
+                "tray-commands",
+                tray_command_stream(Arc::clone(&self.tray_rx)),
+            ),
+            Subscription::run_with_id("feed-events", feed_event_stream(Arc::clone(&self.feed_mgr))),
+        ];
+
+        let interval_secs = (self.settings.refresh_interval_minutes.max(1) as u64) * 60;
+        subs.push(
+            iced::time::every(Duration::from_secs(interval_secs)).map(|_| Message::AutoRefreshTick),
+        );
+
+        // Only refresh relative timestamps while a window is open (0% CPU when hidden in tray).
+        if self.main_window.is_some() {
+            subs.push(
+                iced::time::every(Duration::from_secs(60)).map(|_| Message::RelativeTimeTick),
+            );
+        }
+
+        Subscription::batch(subs)
+    }
+
+    pub fn view(&self, _window: window::Id) -> Element<'_, Message> {
+        let compact = self.compact_layout();
+        let dense = self.dense_layout();
+        let fs = self.font_scale();
+        let shell_margin = if compact { 14.0 } else { 20.0 };
+        let workspace_gap = if compact { 12.0 } else { 14.0 };
+        let article_gap = if compact { 12.0 } else { 16.0 };
+
+        let header = self.view_header(compact, dense, fs);
+        let sidebar = self.view_sidebar(compact, fs);
+        let content_area = self.view_content_area(compact, dense, article_gap, fs);
+
+        let mut workspace_row = row![sidebar].spacing(workspace_gap).height(Length::Fill);
+        if !compact {
+            workspace_row = workspace_row.push(self.view_sidebar_separator());
+        }
+        workspace_row = workspace_row.push(content_area);
+
+        let shell = container(
+            column![header, workspace_row]
+                .spacing(if compact { 14.0 } else { 18.0 })
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(shell_margin)
+        .style(|_| container::Style {
+            background: Some(Background::Color(ThemeTokens::SURFACE)),
+            ..Default::default()
+        });
+
+        let mut layers: Vec<Element<'_, Message>> = vec![shell.into()];
+
+        if let Some(modal) = &self.modal {
+            layers.push(self.view_modal(modal, fs));
+        }
+
+        if let Some(toast) = &self.toast {
+            layers.push(toast_overlay(
+                &toast.title,
+                &toast.message,
+                toast.is_error,
+                fs,
+            ));
+        }
+
+        stack(layers)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn view_header(&self, compact: bool, dense: bool, fs: f32) -> Element<'_, Message> {
+        let brand_w = if dense {
+            174.0
+        } else if compact {
+            194.0
+        } else {
+            245.0
+        };
+
+        let logo_content: Element<'_, Message> = match self.icons.app_header() {
+            Some(h) => iced_image(h).width(22).height(22).into(),
+            None => text("▧").size(18).color(ThemeTokens::ACCENT).into(),
+        };
+
+        let logo_box = container(
+            neu_inset(
+                container(logo_content)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Horizontal::Center)
+                    .align_y(Vertical::Center),
+            )
+            .width(Length::Fixed(42.0))
+            .height(Length::Fixed(42.0))
+            .radius(ThemeTokens::CONTROL_RADIUS),
+        )
+        .style(|_| container::Style {
+            border: Border {
+                color: ACCENT_LINE,
+                width: 1.0,
+                radius: ThemeTokens::CONTROL_RADIUS.into(),
+            },
+            ..Default::default()
+        });
+
+        let brand = row![
+            logo_box,
+            column![
+                text(elide_right(AppMeta::DISPLAY_NAME, brand_w - 58.0, 9.0 * fs))
+                    .size(scaled_px(16.0, fs))
+                    .font(font_semibold())
+                    .color(ThemeTokens::TEXT),
+                text(elide_right(&self.scope_title, brand_w - 58.0, 6.2 * fs))
+                    .size(scaled_px(11.0, fs))
+                    .font(font_regular())
+                    .color(ThemeTokens::MUTED),
+            ]
+            .spacing(1)
+            .width(Length::Fill),
+        ]
+        .spacing(13)
+        .align_y(Alignment::Center)
+        .width(Length::Fixed(brand_w));
+
+        let search_input = text_input("Cerca titolo, fonte o testo…", &self.search_query)
+            .id(self.search_input_id.clone())
+            .on_input(Message::SearchChanged)
+            .size(scaled_px(13.0, fs))
+            .font(font_regular())
+            .padding([0, 6])
+            .width(Length::Fill)
+            .style(styles::neu_text_input);
+
+        let search_icon: Element<'_, Message> = match self.icons.search() {
+            Some(h) => iced_image(h).width(15).height(15).into(),
+            None => text("?")
+                .size(scaled_px(14.0, fs))
+                .color(ThemeTokens::MUTED)
+                .into(),
+        };
+
+        let mut search_row = row![search_icon, search_input]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .width(Length::Fill)
+            .height(Length::Fill);
+
+        if !dense {
+            let kbd_pill = neu_raised_soft(
+                container(
+                    text("Ctrl F")
+                        .size(scaled_px(9.0, fs))
+                        .font(font_semibold())
+                        .color(TEXT_MUTED),
+                )
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Horizontal::Center)
+                .align_y(Vertical::Center),
+            )
+            .width(Length::Fixed(48.0))
+            .height(Length::Fixed(25.0))
+            .radius(12.0);
+            search_row = search_row.push(kbd_pill);
+        }
+
+        let search_bar = neu_inset(search_row)
+            .width(Length::Fill)
+            .height(Length::Fixed(42.0))
+            .padding([0, 12])
+            .radius(ThemeTokens::CONTROL_RADIUS);
+
+        let refresh_btn: Element<'_, Message> = if self.refresh_state.active {
+            neu_btn(
+                "…",
+                Length::Fixed(42.0),
+                42.0,
+                ThemeTokens::CONTROL_RADIUS,
+                scaled_px(15.0, fs),
+                false,
+                false,
+                None,
+            )
+        } else if let Some(h) = self.icons.refresh() {
+            neu_icon_btn(
+                iced_image(h).width(16).height(16).into(),
+                Length::Fixed(42.0),
+                42.0,
+                ThemeTokens::CONTROL_RADIUS,
+                false,
+                true,
+                Some(Message::RefreshAll),
+            )
+        } else {
+            neu_btn(
+                "R",
+                Length::Fixed(42.0),
+                42.0,
+                ThemeTokens::CONTROL_RADIUS,
+                scaled_px(14.0, fs),
+                false,
+                true,
+                Some(Message::RefreshAll),
+            )
+        };
+
+        let settings_btn: Element<'_, Message> = if let Some(h) = self.icons.settings() {
+            neu_icon_btn(
+                iced_image(h).width(17).height(17).into(),
+                Length::Fixed(42.0),
+                42.0,
+                ThemeTokens::CONTROL_RADIUS,
+                true,
+                true,
+                Some(Message::OpenSettings),
+            )
+        } else {
+            neu_btn(
+                "*",
+                Length::Fixed(42.0),
+                42.0,
+                ThemeTokens::CONTROL_RADIUS,
+                scaled_px(15.0, fs),
+                true,
+                true,
+                Some(Message::OpenSettings),
+            )
+        };
+
+        let main_row = row![brand, search_bar, refresh_btn, settings_btn]
+            .spacing(if compact { 12.0 } else { 18.0 })
+            .align_y(Alignment::Center)
+            .width(Length::Fill);
+
+        let mut header_col = column![main_row]
+            .spacing(4)
+            .width(Length::Fill)
+            .height(Length::Fill);
+
+        // Segmented refresh progress track (visible during RefreshScope::All)
+        if self.refresh_state.active
+            && self.refresh_state.scope == RefreshScope::All
+            && self.refresh_state.total > 0
+        {
+            let total = self.refresh_state.total;
+            let current = self.refresh_state.current;
+            let mut segs = row![]
+                .spacing(if total > 1 { 3.0 } else { 0.0 })
+                .width(Length::Fill);
+            for i in 0..total {
+                let color = if i < current {
+                    ThemeTokens::ACCENT
+                } else {
+                    Color::from_rgba(0.0, 0.0, 0.0, 0.45)
+                };
+                segs = segs.push(
+                    container(Space::new(Length::Fill, Length::Fixed(4.0)))
+                        .width(Length::Fill)
+                        .height(Length::Fixed(4.0))
+                        .style(move |_| container::Style {
+                            background: Some(Background::Color(color)),
+                            border: Border {
+                                color: Color::TRANSPARENT,
+                                width: 0.0,
+                                radius: 2.0.into(),
+                            },
+                            ..Default::default()
+                        }),
+                );
+            }
+            header_col = header_col.push(segs);
+        }
+
+        neu_raised_strong(header_col)
+            .width(Length::Fill)
+            .height(Length::Fixed(76.0))
+            .padding(iced::Padding {
+                top: 12.0,
+                right: if compact { 14.0 } else { 18.0 },
+                bottom: 6.0,
+                left: if compact { 16.0 } else { 20.0 },
+            })
+            .radius(ThemeTokens::CARD_RADIUS)
+            .into()
+    }
+
+    fn view_sidebar(&self, compact: bool, fs: f32) -> Element<'_, Message> {
+        let sidebar_w = self.effective_sidebar_width();
+        let pad = if compact { 15.0 } else { 17.0 };
+
+        let top_row = row![
+            column![
+                text("RACCOLTA")
+                    .size(scaled_px(10.0, fs))
+                    .font(font_bold())
+                    .color(TEXT_MUTED),
+                text("Sorgenti")
+                    .size(scaled_px(19.0, fs))
+                    .font(font_semibold())
+                    .color(ThemeTokens::TEXT),
+            ]
+            .width(Length::Fill),
+            neu_btn(
+                "+",
+                Length::Fixed(42.0),
+                42.0,
+                ThemeTokens::CONTROL_RADIUS,
+                scaled_px(15.0, fs),
+                true,
+                true,
+                Some(Message::OpenAddFeed),
+            ),
+        ]
+        .align_y(Alignment::Center)
+        .height(Length::Fixed(48.0));
+
+        let mut list_col = column![].spacing(2).width(Length::Fill);
+        let row_title_w = (sidebar_w - pad * 2.0 - 88.0).max(60.0);
+
+        for (idx, row_data) in self.source_rows.iter().enumerate() {
+            if row_data.first_feed {
+                list_col = list_col.push(
+                    container(divider_line())
+                        .padding([2, 9])
+                        .width(Length::Fill),
+                );
+            }
+
+            let icon_el: Element<'_, Message> = match row_data.kind {
+                ScopeKind::All => match self.icons.app_row(row_data.selected) {
+                    Some(h) => iced_image(h).width(16).height(16).into(),
+                    None => text("•")
+                        .size(scaled_px(14.0, fs))
+                        .color(ThemeTokens::ACCENT)
+                        .into(),
+                },
+                ScopeKind::Category => match self.icons.diamond(row_data.selected) {
+                    Some(h) => iced_image(h).width(12).height(12).into(),
+                    None => text("*")
+                        .size(scaled_px(12.0, fs))
+                        .color(ThemeTokens::MUTED)
+                        .into(),
+                },
+                ScopeKind::Feed => {
+                    if let Some(ref icon_path) = row_data.icon_path
+                        && let Some(h) = self.icons.favicon(icon_path, row_data.selected)
+                    {
+                        iced_image(h).width(16).height(16).into()
+                    } else if let Some(h) = self.icons.app_row(row_data.selected) {
+                        iced_image(h).width(15).height(15).into()
+                    } else {
+                        let alpha = if row_data.selected { 1.0 } else { 0.65 };
+                        text("•")
+                            .size(scaled_px(14.0, fs))
+                            .color(Color::from_rgba(1.0, 0.4, 0.0, alpha))
+                            .into()
+                    }
+                }
+            };
+
+            let badge_label = if row_data.unread_count > 99 {
+                "99+".to_string()
+            } else {
+                row_data.unread_count.to_string()
+            };
+
+            let badge = neu_inset(
+                container(
+                    text(badge_label)
+                        .size(scaled_px(10.0, fs))
+                        .font(font_bold())
+                        .color(if row_data.selected {
+                            ThemeTokens::ACCENT
+                        } else {
+                            ThemeTokens::MUTED
+                        }),
+                )
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Horizontal::Center)
+                .align_y(Vertical::Center),
+            )
+            .width(Length::Fixed(30.0))
+            .height(Length::Fixed(23.0))
+            .radius(11.0);
+
+            let row_inner = row![
+                container(icon_el)
+                    .width(Length::Fixed(18.0))
+                    .align_x(Horizontal::Center),
+                text(elide_right(&row_data.title, row_title_w, 7.6 * fs))
+                    .size(scaled_px(13.0, fs))
+                    .wrapping(text::Wrapping::None)
+                    .font(if row_data.selected {
+                        font_semibold()
+                    } else {
+                        font_regular()
+                    })
+                    .color(if row_data.selected {
+                        ThemeTokens::ACCENT
+                    } else {
+                        ThemeTokens::MUTED
+                    })
+                    .width(Length::Fill),
+                badge,
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .width(Length::Fill)
+            .height(Length::Fill);
+
+            let styled_row: Element<'_, Message> = if row_data.selected {
+                container(
+                    neu_inset(row_inner)
+                        .width(Length::Fill)
+                        .height(Length::Fixed(43.0))
+                        .padding([0, 10])
+                        .radius(ThemeTokens::SMALL_RADIUS),
+                )
+                .style(|_| container::Style {
+                    border: Border {
+                        color: ACCENT_BORDER,
+                        width: 1.0,
+                        radius: ThemeTokens::SMALL_RADIUS.into(),
+                    },
+                    ..Default::default()
+                })
+                .into()
+            } else {
+                container(row_inner)
+                    .width(Length::Fill)
+                    .height(Length::Fixed(43.0))
+                    .padding([0, 10])
+                    .into()
+            };
+
+            list_col = list_col.push(
+                mouse_area(styled_row)
+                    .on_press(Message::SelectSource(idx))
+                    .interaction(iced::mouse::Interaction::Pointer),
+            );
+        }
+
+        let source_scroll = scrollable(list_col)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(styles::neu_scrollbar);
+
+        let mut panel_col = column![top_row, source_scroll]
+            .spacing(9)
+            .width(Length::Fill)
+            .height(Length::Fill);
+
+        // Selected feed inspector card (height 92, visible only for feeds)
+        if let Some(row_data) = self.selected_source_row_data()
+            && row_data.kind == ScopeKind::Feed
+        {
+            let status_text = if !row_data.error.is_empty() {
+                format!("Errore: {}", row_data.error)
+            } else {
+                row_data.status.clone()
+            };
+            let card_inner_w = (sidebar_w - pad * 2.0 - 24.0).max(120.0);
+            let inspector = neu_inset(
+                column![
+                    text(elide_right(&row_data.title, card_inner_w, 7.0 * fs))
+                        .size(scaled_px(12.0, fs))
+                        .font(font_bold())
+                        .color(ThemeTokens::TEXT),
+                    text(elide_right(&status_text, card_inner_w, 5.8 * fs))
+                        .size(scaled_px(10.0, fs))
+                        .font(font_regular())
+                        .color(TEXT_MUTED),
+                    row![
+                        neu_btn(
+                            "Aggiorna",
+                            Length::Fill,
+                            30.0,
+                            ThemeTokens::SMALL_RADIUS,
+                            scaled_px(10.0, fs),
+                            false,
+                            !self.refresh_state.active,
+                            Some(Message::RefreshSelectedFeed),
+                        ),
+                        neu_btn(
+                            "Modifica",
+                            Length::Fill,
+                            30.0,
+                            ThemeTokens::SMALL_RADIUS,
+                            scaled_px(10.0, fs),
+                            false,
+                            true,
+                            Some(Message::OpenEditFeed),
+                        ),
+                        neu_btn(
+                            "Rimuovi",
+                            Length::Fill,
+                            30.0,
+                            ThemeTokens::SMALL_RADIUS,
+                            scaled_px(10.0, fs),
+                            false,
+                            true,
+                            Some(Message::OpenRemoveFeed),
+                        ),
+                    ]
+                    .spacing(6)
+                    .width(Length::Fill),
+                ]
+                .spacing(6)
+                .width(Length::Fill),
+            )
+            .width(Length::Fill)
+            .height(Length::Fixed(94.0))
+            .padding(11)
+            .radius(ThemeTokens::CONTROL_RADIUS);
+
+            panel_col = panel_col.push(inspector);
+        }
+
+        neu_raised_strong(panel_col)
+            .width(Length::Fixed(sidebar_w))
+            .height(Length::Fill)
+            .padding(pad)
+            .radius(ThemeTokens::PANEL_RADIUS)
+            .into()
+    }
+
+    fn view_sidebar_separator(&self) -> Element<'_, Message> {
+        let grip = container(Space::new(1.0, 42.0)).style(|_| container::Style {
+            background: Some(Background::Color(TEXT_MUTED)),
+            ..Default::default()
+        });
+        let bar = neu_inset(
+            container(grip)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Horizontal::Center)
+                .align_y(Vertical::Center),
+        )
+        .width(Length::Fixed(6.0))
+        .height(Length::Fill)
+        .radius(3.0);
+
+        mouse_area(bar)
+            .on_press(Message::SidebarDragStart)
+            .interaction(iced::mouse::Interaction::ResizingHorizontally)
+            .into()
+    }
+
+    fn view_content_area(
+        &self,
+        compact: bool,
+        dense: bool,
+        article_gap: f32,
+        fs: f32,
+    ) -> Element<'_, Message> {
+        let visible_n = self.visible_articles.len();
+        let total_n = self.all_articles.len();
+        let count_label = if visible_n == total_n {
+            if total_n == 1 {
+                "1 articolo".to_string()
+            } else {
+                format!("{total_n} articoli")
+            }
+        } else {
+            format!("{visible_n} di {total_n} articoli")
+        };
+
+        let mut sub_row = row![
+            column![
+                text("VISTA CORRENTE")
+                    .size(scaled_px(10.0, fs))
+                    .font(font_bold())
+                    .color(TEXT_MUTED),
+                text(elide_right(
+                    &self.scope_title,
+                    if compact { 220.0 } else { 320.0 },
+                    9.8 * fs,
+                ))
+                .size(scaled_px(18.0, fs))
+                .font(font_semibold())
+                .color(ThemeTokens::TEXT),
+                text(count_label)
+                    .size(scaled_px(11.0, fs))
+                    .font(font_regular())
+                    .color(ThemeTokens::MUTED),
+            ]
+            .spacing(1)
+            .width(Length::Fill),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        if !dense {
+            sub_row = sub_row.push(
+                text("Solo non letti")
+                    .size(scaled_px(12.0, fs))
+                    .font(font_regular())
+                    .color(ThemeTokens::MUTED),
+            );
+        }
+        sub_row = sub_row.push(neu_toggle(self.unread_only, Message::ToggleUnreadOnly));
+
+        let sub_header = neu_raised_soft(sub_row)
+            .width(Length::Fill)
+            .height(Length::Fixed(70.0))
+            .padding([8, 18])
+            .radius(ThemeTokens::CARD_RADIUS);
+
+        // Compute responsive article list panel width matching Main.qml:354
+        let shell_margin = if compact { 14.0 } else { 20.0 };
+        let workspace_gap = if compact { 12.0 } else { 14.0 };
+        let sep_w = if compact { 0.0 } else { 6.0 + workspace_gap };
+        let content_w = (self.window_size.width
+            - shell_margin * 2.0
+            - self.effective_sidebar_width()
+            - workspace_gap
+            - sep_w)
+            .max(500.0);
+        let min_list_w = if dense {
+            270.0
+        } else if compact {
+            290.0
+        } else {
+            330.0
+        };
+        let max_list_w = if compact { 330.0 } else { 430.0 };
+        let list_w = (content_w * if compact { 0.46 } else { 0.44 }).clamp(min_list_w, max_list_w);
+
+        let article_list = self.view_article_list(compact, list_w, fs);
+        let detail_panel = self.view_detail_panel(compact, fs);
+
+        column![
+            sub_header,
+            row![article_list, detail_panel]
+                .spacing(article_gap)
+                .width(Length::Fill)
+                .height(Length::Fill),
+        ]
+        .spacing(14)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    }
+
+    fn view_article_list(&self, compact: bool, list_w: f32, fs: f32) -> Element<'_, Message> {
+        let pad = if compact { 10.0 } else { 12.0 };
+        let inner_w = (list_w - pad * 2.0).max(180.0);
+
+        let body: Element<'_, Message> = if self.visible_articles.is_empty() {
+            let empty_glyph: Element<'_, Message> = match self.icons.empty_article() {
+                Some(h) => iced_image(h).width(28).height(28).into(),
+                None => Space::new(28.0, 28.0).into(),
+            };
+            container(
+                column![
+                    empty_glyph,
+                    text("Nessun articolo da mostrare")
+                        .size(scaled_px(13.0, fs))
+                        .font(font_bold())
+                        .color(ThemeTokens::TEXT),
+                    text("Aggiorna i feed o modifica i filtri.")
+                        .size(scaled_px(11.0, fs))
+                        .font(font_regular())
+                        .color(TEXT_MUTED),
+                ]
+                .spacing(8)
+                .align_x(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center)
+            .into()
+        } else {
+            // Windowed virtualization: only build & shape `[first - 2 .. last + 2]` visible rows
+            // so 200-500 articles never bloat cosmic-text caches or layout time.
+            const ROW_PITCH: f32 = 73.0;
+            let total_rows = self.visible_articles.len();
+            let max_scroll_y = (total_rows as f32 * ROW_PITCH - self.article_viewport_h).max(0.0);
+            let clamped_scroll_y = self.article_scroll_y.clamp(0.0, max_scroll_y);
+            let first = ((clamped_scroll_y / ROW_PITCH).floor() as usize).saturating_sub(2);
+            let visible_slots = ((self.article_viewport_h / ROW_PITCH).ceil() as usize) + 5;
+            let end = (first + visible_slots).min(total_rows);
+            let start = first.min(end);
+
+            let mut col = column![].spacing(0).width(Length::Fill);
+            if start > 0 {
+                col = col.push(Space::with_height(Length::Fixed(start as f32 * ROW_PITCH)));
+            }
+
+            for (idx, row_data) in self.visible_articles[start..end]
+                .iter()
+                .enumerate()
+                .map(|(offset, r)| (start + offset, r))
+            {
+                let selected =
+                    self.selected_article_id.as_deref() == Some(row_data.item.id.as_str());
+                let top_div: Element<'_, Message> = if idx > 0 && !selected {
+                    container(divider_line())
+                        .padding([0, 8])
+                        .width(Length::Fill)
+                        .into()
+                } else {
+                    Space::with_height(Length::Fixed(1.0)).into()
+                };
+                col = col.push(top_div);
+
+                let title_color = if selected {
+                    ThemeTokens::ACCENT
+                } else if row_data.item.read {
+                    ThemeTokens::MUTED
+                } else {
+                    ThemeTokens::TEXT
+                };
+
+                let unread_dot: Element<'_, Message> = if !row_data.item.read {
+                    container(Space::new(7.0, 7.0))
+                        .style(|_| container::Style {
+                            background: Some(Background::Color(ThemeTokens::ACCENT)),
+                            border: Border {
+                                color: Color::TRANSPARENT,
+                                width: 0.0,
+                                radius: 4.0.into(),
+                            },
+                            ..Default::default()
+                        })
+                        .into()
+                } else {
+                    Space::new(7.0, 7.0).into()
+                };
+
+                let title_text = if row_data.item.title.is_empty() {
+                    "Senza titolo"
+                } else {
+                    row_data.item.title.as_str()
+                };
+
+                let rel = format_relative_time(row_data.item.published, self.now_cache);
+
+                let item_content = column![
+                    row![
+                        text(elide_right(title_text, inner_w - 44.0, 7.8 * fs))
+                            .size(scaled_px(13.0, fs))
+                            .wrapping(text::Wrapping::None)
+                            .font(if row_data.item.read {
+                                font_regular()
+                            } else {
+                                font_semibold()
+                            })
+                            .color(title_color)
+                            .width(Length::Fill),
+                        unread_dot,
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill),
+                    row![
+                        text(elide_right(
+                            &row_data.source_title,
+                            inner_w - 90.0,
+                            6.4 * fs
+                        ))
+                        .size(scaled_px(10.0, fs))
+                        .wrapping(text::Wrapping::None)
+                        .font(font_regular())
+                        .color(ThemeTokens::MUTED)
+                        .width(Length::Fill),
+                        text(rel)
+                            .size(scaled_px(10.0, fs))
+                            .font(font_regular())
+                            .color(TEXT_MUTED),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill),
+                ]
+                .spacing(10)
+                .width(Length::Fill);
+
+                let styled_item: Element<'_, Message> = if selected {
+                    container(
+                        neu_inset(item_content)
+                            .width(Length::Fill)
+                            .height(Length::Fixed(68.0))
+                            .padding([10, 12])
+                            .radius(ThemeTokens::SMALL_RADIUS),
+                    )
+                    .padding(2)
+                    .style(|_| container::Style {
+                        border: Border {
+                            color: ACCENT_BORDER,
+                            width: 1.0,
+                            radius: ThemeTokens::SMALL_RADIUS.into(),
+                        },
+                        ..Default::default()
+                    })
+                    .into()
+                } else {
+                    container(item_content)
+                        .width(Length::Fill)
+                        .height(Length::Fixed(72.0))
+                        .padding([12, 12])
+                        .into()
+                };
+
+                col = col.push(
+                    mouse_area(styled_item)
+                        .on_press(Message::SelectArticle(idx))
+                        .interaction(iced::mouse::Interaction::Pointer),
+                );
+            }
+
+            let trailing = total_rows.saturating_sub(end);
+            if trailing > 0 {
+                col = col.push(Space::with_height(Length::Fixed(
+                    trailing as f32 * ROW_PITCH,
+                )));
+            }
+
+            scrollable(col)
+                .id(self.article_scroll_id.clone())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .on_scroll(Message::ArticleListScrolled)
+                .style(styles::neu_scrollbar)
+                .into()
+        };
+
+        neu_raised_strong(body)
+            .width(Length::Fixed(list_w))
+            .height(Length::Fill)
+            .padding(pad)
+            .radius(ThemeTokens::PANEL_RADIUS)
+            .into()
+    }
+
+    fn view_detail_panel(&self, compact: bool, fs: f32) -> Element<'_, Message> {
+        let pad = if compact { 22.0 } else { 32.0 };
+        let body: Element<'_, Message> = if let Some(article) = &self.selected_article {
+            let local_dt = article
+                .published
+                .to_zoned(TimeZone::system())
+                .strftime("%d/%m/%Y %H:%M")
+                .to_string();
+
+            let mut col = column![
+                row![
+                    text(self.selected_article_source.clone())
+                        .size(scaled_px(11.0, fs))
+                        .font(font_bold())
+                        .color(ThemeTokens::ACCENT)
+                        .width(Length::Fill),
+                    text(local_dt)
+                        .size(scaled_px(11.0, fs))
+                        .font(font_regular())
+                        .color(TEXT_MUTED),
+                ]
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
+                text(article.title.clone())
+                    .size(scaled_px(24.0, fs))
+                    .line_height(1.18)
+                    .font(font_semibold())
+                    .color(ThemeTokens::TEXT)
+                    .width(Length::Fill),
+            ]
+            .spacing(if compact { 12.0 } else { 14.0 })
+            .width(Length::Fill)
+            .height(Length::Fill);
+
+            if !article.author.is_empty() {
+                col = col.push(
+                    text(format!("Di {}", article.author))
+                        .size(scaled_px(12.0, fs))
+                        .font(font_regular())
+                        .color(ThemeTokens::MUTED),
+                );
+            }
+
+            let summary_str = if article.summary.is_empty() {
+                "Nessun sommario disponibile per questo articolo."
+            } else {
+                article.summary.as_str()
+            };
+
+            let summary_scroll = scrollable(
+                text(summary_str)
+                    .size(scaled_px(14.0, fs))
+                    .line_height(1.6)
+                    .font(font_regular())
+                    .color(ThemeTokens::TEXT)
+                    .width(Length::Fill),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(styles::neu_scrollbar);
+
+            let actions = row![
+                neu_btn(
+                    "Apri nel browser",
+                    Length::Fixed(164.0),
+                    42.0,
+                    14.0,
+                    scaled_px(13.0, fs),
+                    true,
+                    !article.link.is_empty(),
+                    Some(Message::OpenSelectedArticle),
+                ),
+                neu_btn(
+                    if article.read {
+                        "Già letto"
+                    } else {
+                        "Segna come letto"
+                    },
+                    Length::Fixed(148.0),
+                    42.0,
+                    14.0,
+                    scaled_px(13.0, fs),
+                    false,
+                    !article.read,
+                    Some(Message::MarkSelectedRead),
+                ),
+            ]
+            .spacing(10);
+
+            col = col.push(divider_line()).push(summary_scroll).push(actions);
+            col.into()
+        } else {
+            let empty_glyph: Element<'_, Message> = match self.icons.empty_article() {
+                Some(h) => iced_image(h).width(32).height(32).into(),
+                None => Space::new(32.0, 32.0).into(),
+            };
+            container(
+                column![
+                    empty_glyph,
+                    text("Seleziona un articolo")
+                        .size(scaled_px(14.0, fs))
+                        .font(font_bold())
+                        .color(ThemeTokens::TEXT),
+                    text("Il contenuto testuale apparirà qui.")
+                        .size(scaled_px(11.0, fs))
+                        .font(font_regular())
+                        .color(TEXT_MUTED),
+                ]
+                .spacing(8)
+                .align_x(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center)
+            .into()
+        };
+
+        neu_raised_strong(body)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(pad)
+            .radius(ThemeTokens::PANEL_RADIUS)
+            .into()
+    }
+
+    fn view_modal<'a>(&'a self, modal: &'a ModalState, fs: f32) -> Element<'a, Message> {
+        let (eyebrow, title, body): (&str, &str, Element<'a, Message>) = match modal {
+            ModalState::AddFeed { url, title } => (
+                "Sorgente",
+                "Aggiungi un feed",
+                column![
+                    text("URL del feed o del sito")
+                        .size(scaled_px(11.0, fs))
+                        .color(ThemeTokens::MUTED),
+                    neu_text_field(
+                        "https://example.com/feed.xml",
+                        url,
+                        fs,
+                        Message::AddUrlChanged,
+                        Some(Message::SubmitAddFeed),
+                        None,
+                    ),
+                    text("Titolo personalizzato")
+                        .size(scaled_px(11.0, fs))
+                        .color(ThemeTokens::MUTED),
+                    neu_text_field(
+                        "Opzionale",
+                        title,
+                        fs,
+                        Message::AddTitleChanged,
+                        Some(Message::SubmitAddFeed),
+                        None,
+                    ),
+                    text("Se il sito espone un feed RSS/Atom diretto, usa quell’indirizzo.")
+                        .size(scaled_px(11.0, fs))
+                        .color(TEXT_MUTED),
+                    Space::with_height(Length::Fill),
+                    row![
+                        Space::with_width(Length::Fill),
+                        neu_btn(
+                            "Annulla",
+                            Length::Fixed(110.0),
+                            42.0,
+                            14.0,
+                            scaled_px(13.0, fs),
+                            false,
+                            !self.modal_busy,
+                            Some(Message::CloseModal),
+                        ),
+                        neu_btn(
+                            if self.modal_busy {
+                                "Aggiungo…"
+                            } else {
+                                "Aggiungi feed"
+                            },
+                            Length::Fixed(140.0),
+                            42.0,
+                            14.0,
+                            scaled_px(13.0, fs),
+                            true,
+                            !self.modal_busy,
+                            Some(Message::SubmitAddFeed),
+                        ),
+                    ]
+                    .spacing(10),
+                ]
+                .spacing(12)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+            ),
+            ModalState::EditFeed {
+                title,
+                category,
+                url,
+                ..
+            } => (
+                "Sorgente",
+                "Modifica feed",
+                column![
+                    text("Titolo")
+                        .size(scaled_px(11.0, fs))
+                        .color(ThemeTokens::MUTED),
+                    neu_text_field(
+                        "Titolo",
+                        title,
+                        fs,
+                        Message::EditTitleChanged,
+                        Some(Message::SubmitEditFeed),
+                        None,
+                    ),
+                    text("Categoria")
+                        .size(scaled_px(11.0, fs))
+                        .color(ThemeTokens::MUTED),
+                    neu_text_field(
+                        "Es. Tecnologia",
+                        category,
+                        fs,
+                        Message::EditCategoryChanged,
+                        Some(Message::SubmitEditFeed),
+                        None,
+                    ),
+                    text(url.clone())
+                        .size(scaled_px(10.0, fs))
+                        .color(TEXT_MUTED),
+                    Space::with_height(Length::Fill),
+                    row![
+                        Space::with_width(Length::Fill),
+                        neu_btn(
+                            "Annulla",
+                            Length::Fixed(110.0),
+                            42.0,
+                            14.0,
+                            scaled_px(13.0, fs),
+                            false,
+                            !self.modal_busy,
+                            Some(Message::CloseModal),
+                        ),
+                        neu_btn(
+                            if self.modal_busy { "Salvo…" } else { "Salva" },
+                            Length::Fixed(110.0),
+                            42.0,
+                            14.0,
+                            scaled_px(13.0, fs),
+                            true,
+                            !self.modal_busy,
+                            Some(Message::SubmitEditFeed),
+                        ),
+                    ]
+                    .spacing(10),
+                ]
+                .spacing(12)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+            ),
+            ModalState::RemoveFeed { title, .. } => (
+                "Conferma",
+                "Rimuovi feed",
+                column![
+                    text(format!(
+                        "Rimuovere “{title}” e gli articoli salvati associati a questa sorgente?"
+                    ))
+                    .size(scaled_px(13.0, fs))
+                    .color(ThemeTokens::MUTED),
+                    Space::with_height(Length::Fill),
+                    row![
+                        Space::with_width(Length::Fill),
+                        neu_btn(
+                            "Annulla",
+                            Length::Fixed(110.0),
+                            42.0,
+                            14.0,
+                            scaled_px(13.0, fs),
+                            false,
+                            !self.modal_busy,
+                            Some(Message::CloseModal),
+                        ),
+                        neu_btn(
+                            if self.modal_busy {
+                                "Rimuovo…"
+                            } else {
+                                "Rimuovi"
+                            },
+                            Length::Fixed(110.0),
+                            42.0,
+                            14.0,
+                            scaled_px(13.0, fs),
+                            true,
+                            !self.modal_busy,
+                            Some(Message::SubmitRemoveFeed),
+                        ),
+                    ]
+                    .spacing(10),
+                ]
+                .spacing(20)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+            ),
+            ModalState::Settings {
+                interval,
+                auto_read,
+                notify,
+                close_to_tray,
+                scale,
+            } => {
+                let mut interval_row = row![].spacing(6);
+                for mins in [1i64, 5, 15, 30, 60, 120, 360] {
+                    let lbl = if mins < 60 {
+                        format!("{mins}m")
+                    } else {
+                        format!("{}h", mins / 60)
+                    };
+                    interval_row = interval_row.push(neu_btn(
+                        lbl,
+                        Length::Fixed(58.0),
+                        34.0,
+                        12.0,
+                        scaled_px(11.0, fs),
+                        *interval == mins,
+                        true,
+                        Some(Message::SettingsIntervalChanged(mins)),
+                    ));
+                }
+
+                let scale_pct = format!("{}%", (scale * 100.0).round() as i32);
+
+                (
+                    "Preferenze",
+                    "Impostazioni",
+                    column![
+                        text("Aggiornamento automatico")
+                            .size(scaled_px(13.0, fs))
+                            .font(font_bold())
+                            .color(ThemeTokens::TEXT),
+                        interval_row,
+                        divider_line(),
+                        row![
+                            text("Segna letto quando cambi articolo")
+                                .size(scaled_px(12.0, fs))
+                                .color(ThemeTokens::MUTED)
+                                .width(Length::Fill),
+                            neu_toggle(*auto_read, Message::SettingsToggleAutoRead),
+                        ]
+                        .align_y(Alignment::Center),
+                        row![
+                            text("Notifiche desktop per nuovi articoli")
+                                .size(scaled_px(12.0, fs))
+                                .color(ThemeTokens::MUTED)
+                                .width(Length::Fill),
+                            neu_toggle(*notify, Message::SettingsToggleNotify),
+                        ]
+                        .align_y(Alignment::Center),
+                        row![
+                            text("Chiudi la finestra nel tray")
+                                .size(scaled_px(12.0, fs))
+                                .color(ThemeTokens::MUTED)
+                                .width(Length::Fill),
+                            neu_toggle(*close_to_tray, Message::SettingsToggleCloseToTray),
+                        ]
+                        .align_y(Alignment::Center),
+                        divider_line(),
+                        row![
+                            text("Dimensione testo")
+                                .size(scaled_px(12.0, fs))
+                                .color(ThemeTokens::MUTED)
+                                .width(Length::Fixed(180.0)),
+                            neu_btn(
+                                "−",
+                                Length::Fixed(36.0),
+                                32.0,
+                                12.0,
+                                scaled_px(14.0, fs),
+                                false,
+                                true,
+                                Some(Message::SettingsScaleDelta(-0.05)),
+                            ),
+                            neu_inset(
+                                container(
+                                    text(scale_pct)
+                                        .size(scaled_px(11.0, fs))
+                                        .color(ThemeTokens::TEXT),
+                                )
+                                .width(Length::Fill)
+                                .height(Length::Fill)
+                                .align_x(Horizontal::Center)
+                                .align_y(Vertical::Center),
+                            )
+                            .width(Length::Fixed(70.0))
+                            .height(Length::Fixed(32.0))
+                            .radius(12.0),
+                            neu_btn(
+                                "+",
+                                Length::Fixed(36.0),
+                                32.0,
+                                12.0,
+                                scaled_px(14.0, fs),
+                                false,
+                                true,
+                                Some(Message::SettingsScaleDelta(0.05)),
+                            ),
+                            Space::with_width(Length::Fill),
+                            neu_btn(
+                                "Apri log",
+                                Length::Fixed(90.0),
+                                34.0,
+                                12.0,
+                                scaled_px(11.0, fs),
+                                false,
+                                true,
+                                Some(Message::OpenLog),
+                            ),
+                        ]
+                        .spacing(10)
+                        .align_y(Alignment::Center),
+                        Space::with_height(Length::Fill),
+                        row![
+                            text(format!("Versione {}", AppMeta::VERSION))
+                                .size(scaled_px(11.0, fs))
+                                .color(TEXT_MUTED)
+                                .width(Length::Fill),
+                            neu_btn(
+                                "Annulla",
+                                Length::Fixed(110.0),
+                                42.0,
+                                14.0,
+                                scaled_px(13.0, fs),
+                                false,
+                                !self.modal_busy,
+                                Some(Message::CloseModal),
+                            ),
+                            neu_btn(
+                                if self.modal_busy { "Salvo…" } else { "Salva" },
+                                Length::Fixed(110.0),
+                                42.0,
+                                14.0,
+                                scaled_px(13.0, fs),
+                                true,
+                                !self.modal_busy,
+                                Some(Message::SubmitSettings),
+                            ),
+                        ]
+                        .spacing(10)
+                        .align_y(Alignment::Center),
+                    ]
+                    .spacing(12)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into(),
+                )
+            }
+            ModalState::LogViewer { path, text: log_t } => (
+                "Diagnostica",
+                "Log applicazione",
+                column![
+                    text(path.clone())
+                        .size(scaled_px(10.0, fs))
+                        .color(TEXT_MUTED),
+                    neu_inset(
+                        scrollable(
+                            text(if log_t.is_empty() {
+                                "Il log è vuoto."
+                            } else {
+                                log_t.as_str()
+                            })
+                            .size(scaled_px(10.0, fs))
+                            .font(font_mono())
+                            .color(ThemeTokens::MUTED)
+                            .width(Length::Fill),
+                        )
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .style(styles::neu_scrollbar),
+                    )
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .padding(12)
+                    .radius(ThemeTokens::CONTROL_RADIUS),
+                    row![
+                        Space::with_width(Length::Fill),
+                        neu_btn(
+                            "Copia",
+                            Length::Fixed(100.0),
+                            38.0,
+                            14.0,
+                            scaled_px(12.0, fs),
+                            false,
+                            true,
+                            Some(Message::CopyLog),
+                        ),
+                        neu_btn(
+                            "Chiudi",
+                            Length::Fixed(100.0),
+                            38.0,
+                            14.0,
+                            scaled_px(12.0, fs),
+                            false,
+                            true,
+                            Some(Message::CloseModal),
+                        ),
+                    ]
+                    .spacing(10),
+                ]
+                .spacing(10)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+            ),
+        };
+
+        modal_surface(
+            eyebrow,
+            title,
+            fs,
+            self.window_size.width,
+            self.window_size.height,
+            Message::CloseModal,
+            body,
+        )
+    }
+}
+
+/// Async stream awaiting POSIX `SIGTERM` and `SIGINT` without any polling timer.
+/// After receiving the first signal, restores `SIG_DFL` so a second signal
+/// guarantees immediate termination if shutdown stalls.
+fn posix_signal_stream() -> BoxStream<'static, Message> {
+    Box::pin(stream::unfold(false, |done| async move {
+        if done {
+            return std::future::pending().await;
+        }
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        let mut sigint =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
+
+        match (sigterm.as_mut(), sigint.as_mut()) {
+            (Some(t), Some(i)) => {
+                tokio::select! {
+                    _ = t.recv() => {}
+                    _ = i.recv() => {}
+                }
+            }
+            (Some(t), None) => {
+                let _ = t.recv().await;
+            }
+            (None, Some(i)) => {
+                let _ = i.recv().await;
+            }
+            (None, None) => return std::future::pending().await,
+        }
+
+        // Restore default disposition so a second SIGTERM/SIGINT terminates immediately.
+        // SAFETY: `libc::signal` with `SIG_DFL` is async-signal-safe and standard POSIX.
+        unsafe {
+            libc::signal(libc::SIGTERM, libc::SIG_DFL);
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+        }
+        Some((Message::PosixSignal, true))
+    }))
+}
+
+fn tray_command_stream(
+    rx_slot: Arc<Mutex<Option<tokio_mpsc::UnboundedReceiver<TrayCommand>>>>,
+) -> BoxStream<'static, Message> {
+    let rx = rx_slot.lock().ok().and_then(|mut g| g.take());
+    Box::pin(stream::unfold(rx, |mut maybe_rx| async move {
+        let Some(ref mut receiver) = maybe_rx else {
+            return std::future::pending().await;
+        };
+        let cmd = receiver.recv().await?;
+        Some((Message::TrayCommandReceived(cmd), maybe_rx))
+    }))
+}
+
+fn feed_event_stream(feed_mgr: Arc<FeedManager>) -> BoxStream<'static, Message> {
+    let rx = feed_mgr.subscribe();
+    Box::pin(stream::unfold(rx, |mut receiver| async move {
+        loop {
+            match receiver.recv().await {
+                Ok(ev) => return Some((Message::FeedEventReceived(ev), receiver)),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    return std::future::pending().await;
+                }
+            }
+        }
+    }))
+}

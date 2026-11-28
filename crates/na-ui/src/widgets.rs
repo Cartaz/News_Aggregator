@@ -1,0 +1,413 @@
+//! Pixel-faithful Dark Neumorphism widgets matching `ui/qml/*.qml`.
+
+use iced::alignment::{Horizontal, Vertical};
+use iced::widget::{Space, button, column, container, mouse_area, opaque, row, text, text_input};
+use iced::{Alignment, Background, Border, Color, Element, Font, Length, Shadow, font};
+use suite_ui::{
+    NeuKind, NeuSurface, ThemeTokens, neu_inset, neu_raised_soft, neu_raised_strong, styles,
+};
+
+pub const TEXT_MUTED: Color = Color::from_rgb(90.0 / 255.0, 90.0 / 255.0, 90.0 / 255.0);
+pub const LINE: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.04);
+pub const ACCENT_BORDER: Color = Color::from_rgba(1.0, 0.4, 0.0, 0.24);
+pub const ACCENT_LINE: Color = Color::from_rgba(1.0, 0.4, 0.0, 0.16);
+pub const MODAL_BACKDROP: Color = Color::from_rgba(0.0, 0.0, 0.0, 0.56);
+
+pub fn font_semibold() -> Font {
+    Font {
+        weight: font::Weight::Semibold,
+        ..Font::with_name(ThemeTokens::FONT_NAME)
+    }
+}
+
+pub fn font_bold() -> Font {
+    Font {
+        weight: font::Weight::Bold,
+        ..Font::with_name(ThemeTokens::FONT_NAME)
+    }
+}
+
+pub fn font_regular() -> Font {
+    Font::with_name(ThemeTokens::FONT_NAME)
+}
+
+pub fn font_mono() -> Font {
+    Font::MONOSPACE
+}
+
+pub fn scaled_px(base: f32, font_scale: f32) -> f32 {
+    (base * font_scale).round().max(8.0)
+}
+
+/// Neumorphic button matching `NeuButton.qml`.
+#[allow(clippy::too_many_arguments)]
+pub fn neu_btn<'a, Message: Clone + 'a>(
+    label: impl Into<String>,
+    width: Length,
+    height: f32,
+    radius: f32,
+    text_size: f32,
+    accent: bool,
+    enabled: bool,
+    on_press: Option<Message>,
+) -> Element<'a, Message> {
+    let text_el = text(label.into())
+        .size(text_size)
+        .font(font_semibold())
+        .align_x(Horizontal::Center)
+        .align_y(Vertical::Center);
+
+    let mut btn = button(
+        container(text_el)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .padding([0, 6])
+    .style(move |_theme, status| {
+        let mut tc = if accent {
+            ThemeTokens::ACCENT
+        } else if matches!(status, button::Status::Hovered) {
+            ThemeTokens::TEXT
+        } else {
+            ThemeTokens::MUTED
+        };
+        if !enabled || matches!(status, button::Status::Disabled) {
+            tc.a *= 0.42;
+        }
+        button::Style {
+            background: None,
+            text_color: tc,
+            border: Border {
+                color: if accent {
+                    ACCENT_BORDER
+                } else {
+                    Color::TRANSPARENT
+                },
+                width: if accent { 1.0 } else { 0.0 },
+                radius: radius.into(),
+            },
+            shadow: Shadow::default(),
+        }
+    });
+
+    if enabled && let Some(msg) = on_press {
+        btn = btn.on_press(msg);
+    }
+
+    NeuSurface::new(btn, NeuKind::RaisedSoft)
+        .width(width)
+        .height(Length::Fixed(height))
+        .radius(radius)
+        .opacity(if enabled { 1.0 } else { 0.42 })
+        .into()
+}
+
+/// Neumorphic icon button matching `NeuButton.qml` with a crisp cached vector glyph.
+pub fn neu_icon_btn<'a, Message: Clone + 'a>(
+    icon: Element<'a, Message>,
+    width: Length,
+    height: f32,
+    radius: f32,
+    accent: bool,
+    enabled: bool,
+    on_press: Option<Message>,
+) -> Element<'a, Message> {
+    let mut btn = button(
+        container(icon)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .padding(0)
+    .style(move |_theme, _status| button::Style {
+        background: None,
+        text_color: ThemeTokens::TEXT,
+        border: Border {
+            color: if accent {
+                ACCENT_BORDER
+            } else {
+                Color::TRANSPARENT
+            },
+            width: if accent { 1.0 } else { 0.0 },
+            radius: radius.into(),
+        },
+        shadow: Shadow::default(),
+    });
+
+    if enabled && let Some(msg) = on_press {
+        btn = btn.on_press(msg);
+    }
+
+    NeuSurface::new(btn, NeuKind::RaisedSoft)
+        .width(width)
+        .height(Length::Fixed(height))
+        .radius(radius)
+        .opacity(if enabled { 1.0 } else { 0.42 })
+        .into()
+}
+
+/// Neumorphic sliding pill toggle matching `NeuToggle.qml` (`46×26`).
+pub fn neu_toggle<'a, Message: Clone + 'a>(
+    checked: bool,
+    on_toggle: Message,
+) -> Element<'a, Message> {
+    let dot_color = if checked {
+        ThemeTokens::ACCENT
+    } else {
+        TEXT_MUTED
+    };
+
+    let dot = container(Space::new(9.0, 9.0)).style(move |_| container::Style {
+        background: Some(Background::Color(dot_color)),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 5.0.into(),
+        },
+        ..Default::default()
+    });
+
+    let thumb = neu_raised_soft(
+        container(dot)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center),
+    )
+    .width(Length::Fixed(18.0))
+    .height(Length::Fixed(18.0))
+    .radius(9.0);
+
+    let track_content: Element<'a, Message> = if checked {
+        row![Space::with_width(Length::Fixed(24.0)), thumb]
+            .align_y(Alignment::Center)
+            .into()
+    } else {
+        row![Space::with_width(Length::Fixed(4.0)), thumb]
+            .align_y(Alignment::Center)
+            .into()
+    };
+
+    let track = neu_inset(
+        container(track_content)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_y(Vertical::Center)
+            .style(move |_| container::Style {
+                border: Border {
+                    color: if checked {
+                        ACCENT_BORDER
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                    width: if checked { 1.0 } else { 0.0 },
+                    radius: 13.0.into(),
+                },
+                ..Default::default()
+            }),
+    )
+    .width(Length::Fixed(46.0))
+    .height(Length::Fixed(26.0))
+    .radius(13.0);
+
+    mouse_area(track)
+        .on_press(on_toggle)
+        .interaction(iced::mouse::Interaction::Pointer)
+        .into()
+}
+
+/// Neumorphic text field matching `NeuTextField.qml` (`height: 42`).
+pub fn neu_text_field<'a, Message: Clone + 'a>(
+    placeholder: &str,
+    value: &str,
+    font_scale: f32,
+    on_input: impl Fn(String) -> Message + 'a,
+    on_submit: Option<Message>,
+    id: Option<text_input::Id>,
+) -> Element<'a, Message> {
+    let mut input = text_input(placeholder, value)
+        .on_input(on_input)
+        .size(scaled_px(13.0, font_scale))
+        .font(font_regular())
+        .padding([0, 14])
+        .width(Length::Fill)
+        .style(styles::neu_text_input);
+
+    if let Some(msg) = on_submit {
+        input = input.on_submit(msg);
+    }
+    if let Some(tid) = id {
+        input = input.id(tid);
+    }
+
+    neu_inset(
+        container(input)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_y(Vertical::Center),
+    )
+    .width(Length::Fill)
+    .height(Length::Fixed(42.0))
+    .radius(ThemeTokens::CONTROL_RADIUS)
+    .into()
+}
+
+/// Horizontal 1px subtle divider matching `Theme.line`.
+pub fn divider_line<'a, Message: 'a>() -> Element<'a, Message> {
+    container(Space::new(Length::Fill, Length::Fixed(1.0)))
+        .width(Length::Fill)
+        .height(Length::Fixed(1.0))
+        .style(|_| container::Style {
+            background: Some(Background::Color(LINE)),
+            ..Default::default()
+        })
+        .into()
+}
+
+/// Modal backdrop + centered dark neumorphic dialog matching `ModalSurface.qml`.
+pub fn modal_surface<'a, Message: Clone + 'a>(
+    eyebrow: &str,
+    title: &str,
+    font_scale: f32,
+    window_w: f32,
+    window_h: f32,
+    close_msg: Message,
+    body: Element<'a, Message>,
+) -> Element<'a, Message> {
+    let panel_w = (window_w - 80.0).clamp(320.0, 620.0);
+    let panel_h = (window_h - 80.0).clamp(300.0, 650.0);
+
+    let header = row![
+        column![
+            text(eyebrow.to_uppercase())
+                .size(scaled_px(10.0, font_scale))
+                .font(font_bold())
+                .color(TEXT_MUTED),
+            text(title.to_string())
+                .size(scaled_px(21.0, font_scale))
+                .font(font_semibold())
+                .color(ThemeTokens::TEXT),
+        ]
+        .spacing(2)
+        .width(Length::Fill),
+        neu_btn(
+            "×",
+            Length::Fixed(38.0),
+            38.0,
+            ThemeTokens::CONTROL_RADIUS,
+            scaled_px(15.0, font_scale),
+            false,
+            true,
+            Some(close_msg.clone()),
+        ),
+    ]
+    .align_y(Alignment::Center);
+
+    let inner = column![header, body]
+        .spacing(18)
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+    let panel = neu_raised_strong(inner)
+        .width(Length::Fixed(panel_w))
+        .height(Length::Fixed(panel_h))
+        .padding(28)
+        .radius(ThemeTokens::PANEL_RADIUS);
+
+    mouse_area(
+        container(opaque(panel))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center)
+            .style(|_| container::Style {
+                background: Some(Background::Color(MODAL_BACKDROP)),
+                ..Default::default()
+            }),
+    )
+    .on_press(close_msg)
+    .into()
+}
+
+/// Bottom-right toast notification matching `Toast.qml`.
+pub fn toast_overlay<'a, Message: 'a>(
+    title: &str,
+    message: &str,
+    is_error: bool,
+    font_scale: f32,
+) -> Element<'a, Message> {
+    let bar_color = if is_error {
+        TEXT_MUTED
+    } else {
+        ThemeTokens::ACCENT
+    };
+    let bar = container(Space::new(4.0, 58.0)).style(move |_| container::Style {
+        background: Some(Background::Color(bar_color)),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 2.0.into(),
+        },
+        ..Default::default()
+    });
+
+    let texts = column![
+        text(elide_right(title, 280.0, 7.2 * font_scale))
+            .size(scaled_px(13.0, font_scale))
+            .font(font_bold())
+            .color(ThemeTokens::TEXT),
+        text(elide_right(message, 520.0, 6.2 * font_scale))
+            .size(scaled_px(11.0, font_scale))
+            .font(font_regular())
+            .color(ThemeTokens::MUTED),
+    ]
+    .spacing(4)
+    .width(Length::Fill);
+
+    let card = NeuSurface::new(
+        row![bar, texts]
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .width(Length::Fill)
+            .height(Length::Fill),
+        NeuKind::RaisedSoft,
+    )
+    .width(Length::Fixed(330.0))
+    .height(Length::Fixed(86.0))
+    .padding([12, 14])
+    .radius(ThemeTokens::CONTROL_RADIUS)
+    .focused(!is_error);
+
+    container(card)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Horizontal::Right)
+        .align_y(Vertical::Bottom)
+        .padding(iced::Padding {
+            top: 0.0,
+            right: 24.0,
+            bottom: 24.0,
+            left: 0.0,
+        })
+        .into()
+}
+
+/// Approximate right-elision (`…`) matching QML `Text.ElideRight`.
+pub fn elide_right(s: &str, max_width_px: f32, avg_char_px: f32) -> String {
+    let max_chars = (max_width_px / avg_char_px.max(4.0)).floor().max(4.0) as usize;
+    let count = s.chars().count();
+    if count <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}

@@ -1,18 +1,8 @@
-# Virtual environment
+# Rust build artifacts
+/target/
+
+# Legacy local virtual environment if still present on disk
 .venv/
-
-# Python caches and build artifacts
-__pycache__/
-*.py[cod]
-*.egg-info/
-build/
-dist/
-
-# Test and coverage artifacts
-.pytest_cache/
-.coverage
-coverage.xml
-htmlcov/
 
 # Editors and OS files
 .idea/
@@ -25,6 +15,3 @@ Thumbs.db
 *.tmp
 *.swp
 *~
-
-# Generated Qt Shader Baker packages
-ui/qml/shaders/*.qsb

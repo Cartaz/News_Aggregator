@@ -1,0 +1,27 @@
+[package]
+name = "na-infra"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Infrastructure layer for News Aggregator (XDG persistence, HTTP/WAF, favicon cache, D-Bus tray & notifications)"
+
+[dependencies]
+ab_glyph.workspace = true
+futures-util.workspace = true
+jiff.workspace = true
+ksni.workspace = true
+na-core.workspace = true
+reqwest.workspace = true
+resvg.workspace = true
+serde_json.workspace = true
+suite-dbus.workspace = true
+suite-platform.workspace = true
+tiny-skia.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

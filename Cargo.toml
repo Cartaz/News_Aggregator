@@ -1,0 +1,53 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/na-core",
+    "crates/na-infra",
+    "crates/na-ui",
+]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+suite-platform = { git = "https://github.com/Cartaz/rust-suite-common.git", rev = "74ee28f4305cc36df420f9d058ebbf9c3f7089d3" }
+suite-dbus = { git = "https://github.com/Cartaz/rust-suite-common.git", rev = "74ee28f4305cc36df420f9d058ebbf9c3f7089d3" }
+suite-ui = { git = "https://github.com/Cartaz/rust-suite-common.git", rev = "74ee28f4305cc36df420f9d058ebbf9c3f7089d3" }
+
+na-core = { path = "crates/na-core" }
+na-infra = { path = "crates/na-infra" }
+
+ab_glyph = "0.2"
+arboard = { version = "3.4", default-features = false, features = ["wayland-data-control"] }
+encoding_rs = "0.8"
+feed-rs = "2.3"
+futures-util = "0.3"
+html-escape = "0.2"
+iced = { version = "0.13.1", default-features = false, features = ["tiny-skia", "tokio", "svg", "image", "advanced"] }
+image = { version = "0.24", default-features = false, features = ["png", "ico", "gif", "jpeg", "webp"] }
+jiff = "0.2"
+ksni = { version = "0.3", features = ["blocking"] }
+libc = "0.2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "deflate", "brotli", "stream"] }
+resvg = { version = "0.42", default-features = false }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha1 = "0.10"
+sha2 = "0.10"
+tempfile = "3.15"
+thiserror = "2.0"
+tiny-skia = "0.11.4"
+tokio = { version = "1.43", default-features = false, features = ["rt", "rt-multi-thread", "time", "sync", "signal", "macros", "process", "io-util"] }
+tokio-util = "0.7"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }
+url = "2.5"
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
