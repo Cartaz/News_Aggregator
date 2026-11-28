@@ -438,6 +438,51 @@ async fn site_icon_service_prefers_mask_icon_and_caches_without_re_fetching() {
     assert_eq!(service.cached_icon_for(&other), Some(pre));
 }
 
+#[tokio::test]
+async fn site_icon_service_concurrent_same_origin_waiters_both_receive_icon() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache_dir = dir.path().join("icons");
+    let png = b"\x89PNG\r\n\x1a\nshared-icon-bytes".to_vec();
+    let png_clone = png.clone();
+    let mock = MockHttp::with_resource_handler(Box::new(move |url| {
+        if url == "https://shared.example/" {
+            Ok(HttpFetchResult {
+                content: b"<html><head><link rel=\"icon\" href=\"/logo.png\"></head></html>"
+                    .to_vec(),
+                etag: String::new(),
+                last_modified: String::new(),
+                not_modified: false,
+                final_url: url.to_string(),
+                content_type: "text/html".to_string(),
+            })
+        } else if url == "https://shared.example/logo.png" {
+            Ok(HttpFetchResult {
+                content: png_clone.clone(),
+                etag: String::new(),
+                last_modified: String::new(),
+                not_modified: false,
+                final_url: url.to_string(),
+                content_type: "image/png".to_string(),
+            })
+        } else {
+            Err(FeedError::fetch(url, "unexpected", Some(404)))
+        }
+    }));
+
+    let service = SiteIconService::new(cache_dir, mock.clone());
+    let feed_a = FeedSource::new("https://shared.example/news.xml", "News");
+    let feed_b = FeedSource::new("https://shared.example/reviews.xml", "Reviews");
+
+    let (res_a, res_b) = tokio::join!(
+        service.resolve_for_source(&feed_a),
+        service.resolve_for_source(&feed_b),
+    );
+    assert!(res_a.is_some());
+    assert_eq!(res_a, res_b);
+    // Only one origin fetch occurred across both concurrent feeds
+    assert_eq!(mock.res_calls().len(), 2);
+}
+
 // ---------------------------------------------------------------------------
 // 4. Diagnostics log tail & tray icon 64x64 ARGB32 badge
 // ---------------------------------------------------------------------------

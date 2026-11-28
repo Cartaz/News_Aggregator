@@ -170,7 +170,10 @@ fn extract_xml_encoding(head: &str) -> Option<&str> {
 }
 
 fn rewrite_xml_prolog_to_utf8(xml: &str) -> String {
-    let head_len = xml.len().min(256);
+    let mut head_len = xml.len().min(256);
+    while head_len > 0 && !xml.is_char_boundary(head_len) {
+        head_len -= 1;
+    }
     let head = &xml[..head_len];
     let Some(prolog_start) = head.find("<?xml") else {
         return xml.to_string();
@@ -291,6 +294,7 @@ pub fn parse_feed_bytes(
             .summary
             .as_ref()
             .map(|s| s.content.as_str())
+            .filter(|s| !s.trim().is_empty())
             .or_else(|| entry.content.as_ref().and_then(|c| c.body.as_deref()))
             .unwrap_or("");
         let summary = truncate(&strip_html(raw_summary), FeedDefaults::MAX_SUMMARY_LENGTH);

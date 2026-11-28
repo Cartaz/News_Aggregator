@@ -200,6 +200,7 @@ pub struct NewsApp {
 
     all_articles: Vec<ArticleRowData>,
     visible_articles: Vec<ArticleRowData>,
+    article_scroll_id: scrollable::Id,
     article_scroll_y: f32,
     article_viewport_h: f32,
     selected_article_id: Option<String>,
@@ -279,6 +280,7 @@ impl NewsApp {
             selected_source_row: 0,
             all_articles: Vec::new(),
             visible_articles: Vec::new(),
+            article_scroll_id: scrollable::Id::unique(),
             article_scroll_y: 0.0,
             article_viewport_h: 650.0,
             selected_article_id: None,
@@ -1373,6 +1375,32 @@ impl NewsApp {
         }
     }
 
+    fn ensure_article_row_visible(&mut self, row_idx: usize) -> Task<Message> {
+        const ROW_PITCH: f32 = 73.0;
+        let row_top = row_idx as f32 * ROW_PITCH;
+        let row_bottom = row_top + ROW_PITCH;
+        let view_top = self.article_scroll_y;
+        let view_bottom = view_top + self.article_viewport_h;
+
+        let target_y = if row_top < view_top {
+            Some(row_top)
+        } else if row_bottom > view_bottom {
+            Some((row_bottom - self.article_viewport_h).max(0.0))
+        } else {
+            None
+        };
+
+        if let Some(y) = target_y {
+            self.article_scroll_y = y;
+            scrollable::scroll_to(
+                self.article_scroll_id.clone(),
+                scrollable::AbsoluteOffset { x: 0.0, y },
+            )
+        } else {
+            Task::none()
+        }
+    }
+
     fn handle_key_pressed(&mut self, key: Key, modifiers: Modifiers) -> Task<Message> {
         let ctrl = modifiers.control();
         let shift = modifiers.shift();
@@ -1413,7 +1441,9 @@ impl NewsApp {
                         .selected_article_row()
                         .map(|r| r.saturating_sub(1))
                         .unwrap_or(0);
-                    return self.update(Message::SelectArticle(next));
+                    let select_task = self.update(Message::SelectArticle(next));
+                    let scroll_task = self.ensure_article_row_visible(next);
+                    return Task::batch([select_task, scroll_task]);
                 }
             }
             Key::Named(keyboard::key::Named::ArrowDown) => {
@@ -1423,7 +1453,9 @@ impl NewsApp {
                         .selected_article_row()
                         .map(|r| (r + 1).min(last))
                         .unwrap_or(0);
-                    return self.update(Message::SelectArticle(next));
+                    let select_task = self.update(Message::SelectArticle(next));
+                    let scroll_task = self.ensure_article_row_visible(next);
+                    return Task::batch([select_task, scroll_task]);
                 }
             }
             Key::Named(keyboard::key::Named::ArrowLeft) if modifiers.alt() => {
@@ -2283,6 +2315,7 @@ impl NewsApp {
             }
 
             scrollable(col)
+                .id(self.article_scroll_id.clone())
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .on_scroll(Message::ArticleListScrolled)

@@ -396,6 +396,32 @@ fn parser_handles_windows_1252_non_utf8_feed() {
     assert_eq!(title, "Caffè");
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].title, "Novità");
+
+    // Regression: multi-byte UTF-8 straddling byte index 256 after Windows-1252 decode
+    let mut padded =
+        b"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><rss version=\"2.0\"><channel><title>"
+            .to_vec();
+    padded.extend(std::iter::repeat_n(0xe8u8, 220));
+    padded.extend_from_slice(
+        b"</title><item><title>Ok</title><link>https://example.com/2</link></item></channel></rss>",
+    );
+    let (title2, items2) = parse_feed_bytes(&padded, "s1", "https://example.com/rss", now).unwrap();
+    assert_eq!(title2.chars().count(), 220);
+    assert_eq!(items2.len(), 1);
+
+    // Regression: empty <summary> falls back to <content> in Atom
+    let atom = br#"<feed xmlns="http://www.w3.org/2005/Atom">
+      <title>Atom</title><id>urn:a</id><updated>2026-08-21T10:00:00Z</updated>
+      <entry>
+        <title>Body Fallback</title><id>urn:e1</id>
+        <link href="https://example.com/e1"/>
+        <updated>2026-08-21T10:00:00Z</updated>
+        <summary></summary>
+        <content type="html">&lt;p&gt;Contenuto reale&lt;/p&gt;</content>
+      </entry>
+    </feed>"#;
+    let (_, atom_items) = parse_feed_bytes(atom, "s1", "https://example.com/atom", now).unwrap();
+    assert_eq!(atom_items[0].summary, "Contenuto reale");
 }
 
 // ---------------------------------------------------------------------------

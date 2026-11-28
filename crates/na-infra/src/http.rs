@@ -343,15 +343,18 @@ fn header_str(
 type ParsedCurlResponse<'a> = (u16, Vec<(String, String)>, &'a [u8]);
 
 fn detect_curl_fallback_binary() -> Option<&'static str> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path_var = std::env::var_os("PATH")?;
+    let dirs: Vec<std::path::PathBuf> = std::env::split_paths(&path_var).collect();
     ["curl_chrome120", "curl-impersonate-chrome", "curl"]
         .into_iter()
         .find(|&candidate| {
-            std::process::Command::new("which")
-                .arg(candidate)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
+            dirs.iter().any(|dir| {
+                let full = dir.join(candidate);
+                full.is_file()
+                    && std::fs::metadata(&full).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+            })
         })
 }
 

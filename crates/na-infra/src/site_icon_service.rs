@@ -14,7 +14,7 @@ use na_core::feed_link_extractor::{
 };
 use na_core::models::FeedSource;
 use suite_platform::{atomic_write_bytes, ensure_dir_0700};
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 use url::Url;
@@ -30,7 +30,7 @@ pub struct SiteIconService {
     semaphore: Arc<Semaphore>,
     cancel: CancellationToken,
     known_paths: Mutex<HashMap<String, Option<PathBuf>>>,
-    in_flight: Mutex<HashSet<String>>,
+    in_flight: Mutex<HashMap<String, Arc<Notify>>>,
 }
 
 impl SiteIconService {
@@ -43,7 +43,7 @@ impl SiteIconService {
             semaphore: Arc::new(Semaphore::new(2)),
             cancel: CancellationToken::new(),
             known_paths: Mutex::new(HashMap::new()),
-            in_flight: Mutex::new(HashSet::new()),
+            in_flight: Mutex::new(HashMap::new()),
         })
     }
 
@@ -120,18 +120,32 @@ impl SiteIconService {
             return None;
         }
 
-        {
+        let maybe_waiter = {
             let mut guard = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-            if !guard.insert(key.clone()) {
-                return None;
+            if let Some(existing) = guard.get(&key) {
+                Some(Arc::clone(existing))
+            } else {
+                guard.insert(key.clone(), Arc::new(Notify::new()));
+                None
+            }
+        };
+
+        if let Some(waiter) = maybe_waiter {
+            tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return None,
+                _ = waiter.notified() => return self.cached_path(&key),
             }
         }
 
         let result = self.resolve_origin(&key, &origin).await;
 
-        {
+        let waiter = {
             let mut guard = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-            guard.remove(&key);
+            guard.remove(&key)
+        };
+        if let Some(notify) = waiter {
+            notify.notify_waiters();
         }
 
         result
