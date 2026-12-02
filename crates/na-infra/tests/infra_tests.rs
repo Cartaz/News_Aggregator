@@ -553,6 +553,11 @@ async fn second_choice_feed_is_used_only_while_the_main_one_is_broken() {
     assert_eq!(mgr.get(&id).unwrap().resolved_feed_url, "");
     assert_eq!(mgr.get(&id).unwrap().http_etag, "");
 
+    // A refresh asked for this feed alone does not wait.
+    mgr.retry_main_feed(&id);
+    refresh(59).await.unwrap();
+    assert_eq!(mock.feed_calls().len(), 8);
+
     // A broken second feed sends us back to the main one at once, and its own
     // links are never followed.
     main_works.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -567,11 +572,12 @@ async fn second_choice_feed_is_used_only_while_the_main_one_is_broken() {
 async fn unreachable_second_choice_feed_does_not_hide_the_main_one() {
     let dir = tempfile::tempdir().unwrap();
     let now = Timestamp::now();
-    let swapped = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let swap = Arc::clone(&swapped);
+    // 0: only the second feed works; 1: it answers 429; 2: only the main one works.
+    let phase = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let current = Arc::clone(&phase);
     let mock = MockHttp::with_feed_handler(Box::new(move |req, _| {
         let url = req.url.to_string();
-        let swapped = swap.load(std::sync::atomic::Ordering::Relaxed);
+        let phase = current.load(std::sync::atomic::Ordering::Relaxed);
         let feed = || rss_with_items("F", &[("a", "https://e.example/a", now)]);
         let result = match url.as_str() {
             "https://e.example" => ok_http(
@@ -584,8 +590,11 @@ async fn unreachable_second_choice_feed_does_not_hide_the_main_one() {
                 "",
                 "",
             ),
-            "https://e.example/main" if swapped => ok_http(feed(), &url, "", ""),
-            "https://o.example/x" if !swapped => ok_http(feed(), &url, "", ""),
+            "https://e.example/main" if phase == 2 => ok_http(feed(), &url, "", ""),
+            "https://o.example/x" if phase == 0 => ok_http(feed(), &url, "", ""),
+            "https://o.example/x" if phase == 1 => {
+                Err(FeedError::fetch(url, "HTTP 429", Some(429)))
+            }
             "https://o.example/x" => Err(FeedError::fetch(url, "host irraggiungibile", None)),
             _ => Err(FeedError::fetch(url, "HTTP 500", Some(500))),
         };
@@ -598,7 +607,17 @@ async fn unreachable_second_choice_feed_does_not_hide_the_main_one() {
         .unwrap();
     assert_eq!(mgr.get(&id).unwrap().resolved_feed_url, "");
 
-    swapped.store(true, std::sync::atomic::Ordering::Relaxed);
+    // A rate limit gets no further request, and the next refresh starts over.
+    let calls = mock.feed_calls().len();
+    phase.store(1, std::sync::atomic::Ordering::Relaxed);
+    let token = CancellationToken::new;
+    assert!(mgr.refresh_at(&id, token(), now).await.is_err());
+    assert_eq!(mock.feed_calls().len(), calls + 1);
+    phase.store(0, std::sync::atomic::Ordering::Relaxed);
+    mgr.refresh_at(&id, token(), now).await.unwrap();
+    assert_eq!(mock.feed_calls().len(), calls + 4);
+
+    phase.store(2, std::sync::atomic::Ordering::Relaxed);
     let later = now + SignedDuration::from_mins(5);
     mgr.refresh_at(&id, CancellationToken::new(), later)
         .await

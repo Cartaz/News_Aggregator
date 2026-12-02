@@ -645,6 +645,8 @@ impl FeedManager {
             {
                 Ok(res) => return Ok((res, Some(feed.retry_at))),
                 Err(FeedError::Cancelled) => return Err(FeedError::Cancelled),
+                // Do not add requests to a host that asks to slow down.
+                Err(err) if err.status_code() == Some(429) => return Err(err),
                 Err(err) => info!(
                     "Feed provvisorio non più valido per {} ({err}); rifaccio discovery",
                     source.url
@@ -710,6 +712,13 @@ impl FeedManager {
         source.http_last_modified = result.last_modified.clone();
     }
 
+    /// Look for the main feed at the next refresh, without waiting for the
+    /// provisional one to expire.
+    pub fn retry_main_feed(&self, source_id: &str) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.provisional_feeds.remove(source_id);
+    }
+
     /// Refresh a single feed source asynchronously with cancellation & epoch guards.
     pub async fn refresh(
         self: &Arc<Self>,
@@ -768,7 +777,8 @@ impl FeedManager {
                 let stale = {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     if st.is_current(source_id, epoch) {
-                        if !err.stops_discovery() {
+                        // Only a network failure says nothing about this feed.
+                        if !err.stops_discovery() || err.status_code().is_some() {
                             st.provisional_feeds.remove(source_id);
                         }
                         if let Some(current) = st.sources.get_mut(source_id) {

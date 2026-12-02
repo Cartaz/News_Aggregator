@@ -434,13 +434,7 @@ impl NewsApp {
         let min = self.sidebar_min_width();
         let shown = chosen.max(min) + delta;
         let narrowest = UIConstraints::SOURCE_LIST_MIN_WIDTH as f32;
-        let width = if shown > min {
-            shown
-        } else if delta < 0.0 {
-            narrowest
-        } else {
-            chosen
-        };
+        let width = if shown > min { shown } else { chosen + delta };
         width.clamp(narrowest, UIConstraints::SOURCE_LIST_MAX_WIDTH as f32)
     }
 
@@ -741,6 +735,7 @@ impl NewsApp {
         let cancel = CancellationToken::new();
         self.refresh_cancel = Some(cancel.clone());
         let mgr = Arc::clone(&self.feed_mgr);
+        mgr.retry_main_feed(&source_id);
         Task::perform(
             async move {
                 mgr.refresh(&source_id, cancel)
@@ -1377,7 +1372,7 @@ impl NewsApp {
             Message::SettingsScaleDelta(delta) => {
                 if let Some(ModalState::Settings { scale, .. }) = &mut self.modal {
                     *scale = ((*scale + delta) * 100.0).round() / 100.0;
-                    // Narrower than what the file accepts: beyond this rows lose text.
+                    // Narrower than what the file accepts: beyond this little fits on screen.
                     *scale = scale.clamp(0.75, 1.5);
                 }
                 Task::none()
@@ -2913,7 +2908,7 @@ impl NewsApp {
                             text("Dimensione testo")
                                 .size(scaled_px(12.0, fs))
                                 .color(ThemeTokens::MUTED)
-                                .width(Length::Fixed(fit_text(180.0, fs))),
+                                .width(Length::Fixed(180.0)),
                             neu_btn(
                                 "−",
                                 Length::Fixed(36.0),
@@ -2951,7 +2946,7 @@ impl NewsApp {
                             Space::with_width(Length::Fill),
                             neu_btn(
                                 "Apri log",
-                                Length::Fixed(fit_text(90.0, fs)),
+                                Length::Fixed(90.0),
                                 34.0,
                                 12.0,
                                 scaled_px(11.0, fs),
@@ -3240,7 +3235,8 @@ mod tests {
         assert_eq!(app.resized_sidebar(240.0, -16.0), 240.0);
         assert_eq!(app.resized_sidebar(240.0, 16.0), min + 16.0);
         assert_eq!(app.resized_sidebar(400.0, -16.0), 384.0);
-        assert_eq!(app.resized_sidebar(min + 16.0, -16.0), 240.0);
+        assert_eq!(app.resized_sidebar(min + 16.0, -16.0), min);
+        assert_eq!(app.resized_sidebar(min - 10.0, -1.0), min - 11.0);
 
         // The chosen width is not on screen here: steps must not change it.
         app.window_size = Size::new(1100.0, 800.0);
