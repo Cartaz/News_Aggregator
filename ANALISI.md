@@ -17,7 +17,7 @@ Le prove sono state fatte su un clone in una cartella temporanea, con percorsi X
 Le fasi 1-7 sono state eseguite nel branch `audit/2026-12-02`; i punti qui sotto descrivono il codice **prima** delle correzioni. Scelte e parti non fatte:
 
 - **M2**: i link aperti restano senza parametri di tracking noti (`utm_*`, `fbclid`…); tutto il resto, frammento compreso, è conservato.
-- **M9**: le favicon SVG non sono più scaricate. Un sito che offre solo SVG mostra l'icona generica.
+- **M9**: le favicon SVG e WebP non sono più scaricate. Un sito che offre solo quelle mostra l'icona generica.
 - **B10**: i pulsanti restano tra 0,75 e 1,5. Già a 1,5 la seconda riga degli articoli non ci sta: salire a 2,0 peggiorerebbe solo.
 - **B15 / fase 8**: aggiornati reqwest 0.13 e le dipendenze compatibili. iced 0.14, resvg e image restano fermi: vanno aggiornati insieme a `rust-suite-common`, condivisa con altre app.
 
