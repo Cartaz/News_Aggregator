@@ -93,8 +93,8 @@ fn main() -> ExitCode {
     }
     na_infra::diagnostics::init_logging(paths.log_file.clone());
     let instance = match single_instance::claim(&paths.data_dir) {
-        Ok(InstanceClaim::Primary(guard)) => guard,
-        Ok(InstanceClaim::AlreadyRunning) => {
+        InstanceClaim::Primary(guard) => guard,
+        InstanceClaim::AlreadyRunning => {
             eprintln!("News Aggregator è già in esecuzione.");
             if !flags.start_hidden
                 && let Err(err) = single_instance::request_show(&paths.data_dir)
@@ -102,10 +102,6 @@ fn main() -> ExitCode {
                 eprintln!("Impossibile mostrare la finestra già aperta: {err}");
             }
             return ExitCode::SUCCESS;
-        }
-        Err(err) => {
-            eprintln!("Impossibile bloccare {}: {err}", paths.data_dir.display());
-            return ExitCode::FAILURE;
         }
     };
     let outcome = iced::daemon(NewsApp::title, NewsApp::update, NewsApp::view)

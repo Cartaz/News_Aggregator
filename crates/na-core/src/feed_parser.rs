@@ -284,13 +284,30 @@ fn normalize_namespaces(xml: Cow<'_, [u8]>) -> Cow<'_, [u8]> {
     Cow::Owned(head)
 }
 
-/// True when the document contains an `<item>`/`<entry>` start tag.
+/// True when the document contains an `<item>`/`<entry>` start tag outside
+/// comments and CDATA sections.
 fn contains_entries(xml: &[u8]) -> bool {
-    [&b"<item"[..], b"<entry"].into_iter().any(|tag| {
-        xml.windows(tag.len() + 1).any(|w| {
-            w.starts_with(tag) && (w[tag.len()].is_ascii_whitespace() || w[tag.len()] == b'>')
-        })
-    })
+    let mut i = 0usize;
+    while let Some(pos) = xml[i..].iter().position(|&b| b == b'<') {
+        let start = i + pos;
+        let rest = &xml[start..];
+        let is_entry = [&b"<item"[..], b"<entry"].into_iter().any(|tag| {
+            rest.starts_with(tag)
+                && rest
+                    .get(tag.len())
+                    .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>')
+        });
+        if is_entry {
+            return true;
+        }
+        i = start + 1;
+        for (open, close) in [(&b"<!--"[..], &b"-->"[..]), (b"<![CDATA[", b"]]>")] {
+            if rest.starts_with(open) {
+                i = find_subslice(rest, close).map_or(xml.len(), |end| start + end);
+            }
+        }
+    }
+    false
 }
 
 /// Pick the article page among an entry's links (`rel` absent or `alternate` first),

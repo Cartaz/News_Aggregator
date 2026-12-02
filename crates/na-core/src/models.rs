@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use jiff::{SignedDuration, Timestamp};
+use url::{ParseError, Url};
 
 use crate::constants::FeedDefaults;
 use crate::item_identity::{
@@ -104,8 +105,25 @@ impl FeedSource {
     {
         let new_items: Vec<FeedItem> = new_items.into_iter().collect();
         let mut link_uses: HashMap<String, (usize, usize)> = HashMap::new();
+        // Earlier releases stored relative links as they were.
+        let feed_url = if self.resolved_feed_url.is_empty() {
+            &self.url
+        } else {
+            &self.resolved_feed_url
+        };
+        let base = Url::parse(feed_url).ok();
+        let absolute = |link: &str| match &base {
+            Some(base) if Url::parse(link) == Err(ParseError::RelativeUrlWithoutBase) => base
+                .join(link)
+                .map_or_else(|_| link.to_string(), |url| url.to_string()),
+            _ => link.to_string(),
+        };
+        let old_key = |item: &FeedItem| match item.link.as_str() {
+            "" => String::new(),
+            link => canonicalize_url(&absolute(link)),
+        };
         for item in &self.items {
-            link_uses.entry(canonicalize_url(&item.link)).or_default().0 += 1;
+            link_uses.entry(old_key(item)).or_default().0 += 1;
         }
         for item in &new_items {
             link_uses.entry(canonicalize_url(&item.link)).or_default().1 += 1;
@@ -121,7 +139,7 @@ impl FeedSource {
             if !item.guid.is_empty() {
                 previous_by_guid.insert(item.guid.as_str(), item);
             }
-            let canon = canonicalize_url(&item.link);
+            let canon = old_key(item);
             if !canon.is_empty() {
                 previous_by_link.insert(canon, item);
             } else if item.guid.is_empty() {
@@ -151,14 +169,18 @@ impl FeedSource {
                     }
                 })
                 .or_else(|| {
-                    // Different GUIDs on a link shared by several articles (changelogs,
-                    // status pages) are different articles; on a link of its own the
-                    // article only changed, gained or lost its GUID.
-                    let unique = link_uses.get(&canonical_link) == Some(&(1, 1));
+                    // Different GUIDs on a shared link (changelogs, status pages) are
+                    // different articles. The same article gained, lost or changed its
+                    // GUID only if nothing else tells the two apart.
+                    let unshared = link_uses.get(&canonical_link) == Some(&(1, 1));
                     previous_by_link
                         .get(&canonical_link)
                         .copied()
-                        .filter(|old| unique || item.guid.is_empty() || old.guid.is_empty())
+                        .filter(|old| {
+                            item.guid.is_empty()
+                                || old.guid.is_empty()
+                                || (unshared && old.link == item.link && old.title == item.title)
+                        })
                 })
                 .or_else(|| {
                     if item.guid.is_empty() && canonical_link.is_empty() {

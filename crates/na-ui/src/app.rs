@@ -3069,7 +3069,7 @@ mod tests {
     fn app_in(dir: &tempfile::TempDir, start_hidden: bool) -> NewsApp {
         let paths = AppPaths::in_root(dir.path());
         paths.ensure_user_dirs().unwrap();
-        let Ok(InstanceClaim::Primary(instance)) = single_instance::claim(&paths.data_dir) else {
+        let InstanceClaim::Primary(instance) = single_instance::claim(&paths.data_dir) else {
             panic!("the temporary data directory must be free");
         };
         let flags = AppFlags {

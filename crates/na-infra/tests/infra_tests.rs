@@ -313,11 +313,11 @@ async fn second_instance_is_rejected_and_can_ask_for_the_window() {
     // A crashed instance leaves its socket behind.
     drop(std::os::unix::net::UnixDatagram::bind(dir.path().join("instance.sock")).unwrap());
 
-    let InstanceClaim::Primary(mut guard) = single_instance::claim(dir.path()).unwrap() else {
+    let InstanceClaim::Primary(mut guard) = single_instance::claim(dir.path()) else {
         panic!("first instance must own the directory");
     };
     assert!(matches!(
-        single_instance::claim(dir.path()).unwrap(),
+        single_instance::claim(dir.path()),
         InstanceClaim::AlreadyRunning
     ));
 
@@ -332,8 +332,13 @@ async fn second_instance_is_rejected_and_can_ask_for_the_window() {
     .unwrap();
 
     drop(guard);
+    // Without a lock the application still starts.
     assert!(matches!(
-        single_instance::claim(dir.path()).unwrap(),
+        single_instance::claim(&dir.path().join("missing")),
+        InstanceClaim::Primary(_)
+    ));
+    assert!(matches!(
+        single_instance::claim(dir.path()),
         InstanceClaim::Primary(_)
     ));
 }
@@ -590,6 +595,12 @@ async fn site_icon_service_skips_svg_and_unshowable_icons_and_caches() {
     let pre = cache_dir.join(format!("{key}.png"));
     fs::write(&pre, fs::read(fixture("icon.png")).unwrap()).unwrap();
     assert_eq!(service.cached_icon_for(&other), Some(pre));
+
+    // …but not the HTML pages they sometimes saved as icons
+    let broken = FeedSource::new("https://broken.example/rss.xml", "Broken");
+    let key = icon_cache_key("https://broken.example");
+    fs::write(cache_dir.join(format!("{key}.ico")), "<html></html>").unwrap();
+    assert_eq!(service.cached_icon_for(&broken), None);
 }
 
 #[tokio::test]

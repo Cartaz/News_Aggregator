@@ -539,7 +539,7 @@ fn favicon_discovery_key_and_sniffing() {
 
     assert_eq!(icon_extension(b"\x89PNG\r\n\x1a\nxxxx"), Some("png"));
     assert_eq!(icon_extension(b"\x00\x00\x01\x00abcd"), Some("ico"));
-    assert_eq!(icon_extension(b"RIFF1234WEBP"), Some("webp"));
+    assert_eq!(icon_extension(b"RIFF1234WEBP"), None);
     assert_eq!(
         icon_extension(b"<svg xmlns='http://www.w3.org/2000/svg'/>"),
         None

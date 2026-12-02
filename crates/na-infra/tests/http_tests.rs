@@ -100,7 +100,34 @@ async fn a_broken_candidate_does_not_stop_discovery() {
         _ => response("500 Internal Server Error", "", ""),
     });
     let result = fetch(&format!("http://{addr}/")).await.unwrap();
-    assert_eq!(result.resolved_url, format!("http://{addr}/buono"));
+    assert_eq!(result.title, "Locale");
+    // The broken candidate came first and may recover: the other is not remembered.
+    assert_eq!(result.resolved_url, "");
+}
+
+#[tokio::test]
+async fn temporarily_broken_candidates_report_their_own_error() {
+    let addr = serve(|path, _| match path {
+        "/" => response(
+            "200 OK",
+            "Content-Type: text/html\r\n",
+            r#"<html><head><link rel="alternate" type="application/rss+xml" href="/rotto"></head></html>"#,
+        ),
+        "/rotto" => response("500 Internal Server Error", "", ""),
+        _ => response("404 Not Found", "", ""),
+    });
+    let err = fetch(&format!("http://{addr}/")).await.unwrap_err();
+    assert_eq!(err.status_code(), Some(500));
+}
+
+#[tokio::test]
+async fn untitled_redirected_feeds_keep_the_requested_name() {
+    let addr = serve(|path, _| match path {
+        "/feed.xml" => response("302 Found", "Location: /x.xml?token=abc\r\n", ""),
+        _ => response("200 OK", "", &FEED.replace("<title>Locale</title>", "")),
+    });
+    let url = format!("http://{addr}/feed.xml");
+    assert_eq!(fetch(&url).await.unwrap().title, url);
 }
 
 #[tokio::test]

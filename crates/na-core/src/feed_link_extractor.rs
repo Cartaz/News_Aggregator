@@ -185,7 +185,8 @@ pub fn icon_cache_key(origin: &str) -> String {
 /// Detect a raster icon format from its magic bytes only.
 ///
 /// Content-Type and URL suffix are not trusted (sites answer `/favicon.ico` with
-/// HTML), and SVG is rejected: rendering untrusted SVG can crash or hang the app.
+/// HTML). SVG and WebP are rejected: a tiny untrusted file can crash the app or make
+/// the decoder allocate gigabytes before any size limit applies.
 pub fn icon_extension(data: &[u8]) -> Option<&'static str> {
     if data.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some("png")
@@ -195,8 +196,6 @@ pub fn icon_extension(data: &[u8]) -> Option<&'static str> {
         Some("gif")
     } else if data.starts_with(b"\xff\xd8\xff") {
         Some("jpg")
-    } else if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
-        Some("webp")
     } else {
         None
     }

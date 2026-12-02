@@ -39,8 +39,8 @@ pub fn parse_feed_date(raw: &str) -> Option<Timestamp> {
             if is_meridiem(suffix) {
                 time = to_24_hours(time?, suffix);
             } else if !suffix.is_empty() {
-                offset = Some(parse_zone(suffix)?);
-                offset_is_numeric = true;
+                offset = parse_zone(suffix);
+                offset_is_numeric = suffix.starts_with(['+', '-']);
             }
         } else if let Some(clock) = time
             && is_meridiem(token)
@@ -52,7 +52,7 @@ pub fn parse_feed_date(raw: &str) -> Option<Timestamp> {
             // "+0800 CST": the number is exact, the name is ambiguous.
             if !offset_is_numeric {
                 offset = Some(zone);
-                offset_is_numeric = token.starts_with(['+', '-']);
+                offset_is_numeric = token.contains(['+', '-']);
             }
         } else if let Ok(number) = token.parse::<i16>() {
             if day.is_none() && (1..=31).contains(&number) {
@@ -106,7 +106,8 @@ fn split_time_suffix(token: &str) -> (&str, &str) {
 }
 
 fn is_meridiem(token: &str) -> bool {
-    token.eq_ignore_ascii_case("am") || token.eq_ignore_ascii_case("pm")
+    let letters = token.replace('.', "");
+    letters.eq_ignore_ascii_case("am") || letters.eq_ignore_ascii_case("pm")
 }
 
 fn to_24_hours((hour, minute, second): (i8, i8, i8), meridiem: &str) -> Option<(i8, i8, i8)> {
@@ -114,7 +115,7 @@ fn to_24_hours((hour, minute, second): (i8, i8, i8), meridiem: &str) -> Option<(
         // "17:00 PM" is already on the 24 hour clock.
         return Some((hour, minute, second));
     }
-    let afternoon = meridiem.eq_ignore_ascii_case("pm");
+    let afternoon = meridiem.starts_with(['p', 'P']);
     Some((hour % 12 + if afternoon { 12 } else { 0 }, minute, second))
 }
 
@@ -139,13 +140,26 @@ fn parse_month(token: &str) -> Option<i8> {
 }
 
 fn parse_zone(token: &str) -> Option<Offset> {
+    // "GMT+0100" and "UTC+2" carry the same number as "+0100".
+    let token = ["GMT", "UTC"]
+        .into_iter()
+        .find_map(|name| token.strip_prefix(name))
+        .filter(|rest| rest.starts_with(['+', '-']))
+        .unwrap_or(token);
     if let Some(digits) = token.strip_prefix(['+', '-']) {
-        let digits: String = digits.chars().filter(|c| *c != ':').collect();
-        if !matches!(digits.len(), 2 | 4) || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        // "+01:00", "+0100", "+100", "+01", "+1"
+        let (hours, minutes) = match digits.split_once(':') {
+            Some(parts) => parts,
+            None if digits.len() > 2 && digits.is_ascii() => digits.split_at(digits.len() - 2),
+            None => (digits, "0"),
+        };
+        let valid =
+            |part: &str| matches!(part.len(), 1 | 2) && part.bytes().all(|b| b.is_ascii_digit());
+        if !valid(hours) || !valid(minutes) {
             return None;
         }
-        let hours: i32 = digits[..2].parse().ok()?;
-        let minutes: i32 = digits.get(2..4).map_or(Ok(0), str::parse).ok()?;
+        let hours: i32 = hours.parse().ok()?;
+        let minutes: i32 = minutes.parse().ok()?;
         let seconds = (hours * 60 + minutes) * 60;
         let signed = if token.starts_with('-') {
             -seconds
@@ -213,6 +227,15 @@ mod tests {
         check("Mon, 30 Nov 2026 10:00:00Z", "2026-11-30T10:00:00Z");
         check("Nov 5, 2026 5:00 PM", "2026-11-05T17:00:00Z");
         check("Nov 5, 2026 12:30am", "2026-11-05T00:30:00Z");
+        check("Nov 5, 2026 5:00 p.m.", "2026-11-05T17:00:00Z");
+        check(
+            "Mon Nov 30 2026 10:00:00 GMT+0100 (CET)",
+            "2026-11-30T09:00:00Z",
+        );
+        check("30 Nov 2026, 10:00:00 UTC+2", "2026-11-30T08:00:00Z");
+        check("30 Nov 2026, 10:00:00 -5", "2026-11-30T15:00:00Z");
+        check("2026-11-30T10:00:00+1:00", "2026-11-30T09:00:00Z");
+        check("Mon, 30 Nov 2026 10:00:00AEST", "2026-11-30T10:00:00Z");
     }
 
     #[test]

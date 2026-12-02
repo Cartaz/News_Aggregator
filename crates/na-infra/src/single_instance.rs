@@ -11,7 +11,7 @@ const SHOW_REQUEST: &[u8] = b"show";
 
 /// Held for the whole process lifetime; dropping it releases the lock.
 pub struct InstanceGuard {
-    _lock: File,
+    _lock: Option<File>,
     socket: Option<UnixDatagram>,
 }
 
@@ -26,29 +26,34 @@ fn socket_path(data_dir: &Path) -> PathBuf {
 }
 
 /// Try to become the only instance working on `data_dir`.
-pub fn claim(data_dir: &Path) -> io::Result<InstanceClaim> {
+pub fn claim(data_dir: &Path) -> InstanceClaim {
     let lock = File::options()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(data_dir.join("instance.lock"))?;
-    match lock.try_lock() {
-        Ok(()) => {}
-        Err(TryLockError::WouldBlock) => return Ok(InstanceClaim::AlreadyRunning),
-        // Some network filesystems have no locks: better unguarded than unusable.
-        Err(TryLockError::Error(err)) => warn!("Controllo istanza unica non disponibile: {err}"),
-    }
-    // Holding the lock, any leftover socket belongs to a dead process.
+        .open(data_dir.join("instance.lock"))
+        .map_err(TryLockError::Error)
+        .and_then(|file| file.try_lock().map(|()| file));
+    let lock = match lock {
+        Ok(file) => Some(file),
+        Err(TryLockError::WouldBlock) => return InstanceClaim::AlreadyRunning,
+        // Read-only folder or filesystem without locks: better unguarded than unusable.
+        Err(TryLockError::Error(err)) => {
+            warn!("Controllo istanza unica non disponibile: {err}");
+            None
+        }
+    };
+    // With the lock held, any leftover socket belongs to a dead process.
     let path = socket_path(data_dir);
     let _ = std::fs::remove_file(&path);
     let socket = UnixDatagram::bind(&path)
         .and_then(|socket| socket.set_nonblocking(true).map(|()| socket))
         .map_err(|err| warn!("Richieste di altre istanze non disponibili: {err}"))
         .ok();
-    Ok(InstanceClaim::Primary(InstanceGuard {
+    InstanceClaim::Primary(InstanceGuard {
         _lock: lock,
         socket,
-    }))
+    })
 }
 
 /// Ask the running instance to show its window.

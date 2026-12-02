@@ -21,7 +21,7 @@ use url::Url;
 use crate::http::HttpClient;
 use crate::icon_image::is_decodable;
 
-const VALID_ICON_EXTS: &[&str] = &["png", "ico", "gif", "jpg", "webp"];
+const VALID_ICON_EXTS: &[&str] = &["png", "ico", "gif", "jpg"];
 
 pub struct SiteIconService {
     cache_dir: PathBuf,
@@ -73,6 +73,8 @@ impl SiteIconService {
                 }
                 if let Some(ext) = path.extension().and_then(|e| e.to_str())
                     && VALID_ICON_EXTS.contains(&ext)
+                    // Earlier releases also stored files that are not images.
+                    && fs::read(&path).is_ok_and(|bytes| is_decodable(&bytes))
                 {
                     found = Some(path);
                     break;
@@ -212,7 +214,7 @@ impl SiteIconService {
                 .http
                 .fetch_resource(
                     &candidate,
-                    "image/png,image/webp,image/x-icon,image/*;q=0.5",
+                    "image/png,image/x-icon,image/gif,image/jpeg;q=0.9,*/*;q=0.1",
                     self.timeout_secs,
                     FeedDefaults::ICON_MAX_BYTES,
                     self.cancel.clone(),

@@ -266,3 +266,47 @@ fn blank_links_do_not_point_to_the_feed() {
     assert_eq!(item.link, "https://a.b/c");
     assert_eq!(atom_entry(r#"<link href=""/>"#).link, "");
 }
+
+#[test]
+fn a_new_entry_replacing_the_only_one_of_a_changelog_is_unread() {
+    let item = |version: &str, day: i64| {
+        FeedItem::from_raw(
+            "s",
+            version,
+            &format!("https://ex.com/changelog#{version}"),
+            "",
+            now() - SignedDuration::from_hours(day * 24),
+            "",
+            version,
+        )
+    };
+    let mut source = FeedSource::new("https://f", "f");
+    source.replace_items([item("v1", 4)], now());
+    let id = source.items[0].id.clone();
+    source.mark_read(&id);
+    assert_eq!(source.replace_items([item("v2", 0)], now()).len(), 1);
+    assert!(!source.items[0].read);
+}
+
+#[test]
+fn relative_links_stored_by_earlier_releases_keep_the_read_state() {
+    let item = |link: &str| FeedItem::from_raw("s", "t", link, "", now(), "", "");
+    let mut source = FeedSource::new("https://ex.com/feed.xml", "f");
+    source.items = vec![item("/rel/1")];
+    source.items[0].read = true;
+    assert!(
+        source
+            .replace_items([item("https://ex.com/rel/1")], now())
+            .is_empty()
+    );
+    assert!(source.items[0].read);
+}
+
+#[test]
+fn commented_out_items_do_not_make_an_empty_feed_an_error() {
+    let (_, items) = parse(
+        "<rss version=\"2.0\"><channel><title>t</title><!-- <item> --><description>\
+         <![CDATA[<item>]]></description></channel></rss>",
+    );
+    assert!(items.is_empty());
+}

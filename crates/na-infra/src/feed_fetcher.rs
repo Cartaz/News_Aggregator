@@ -50,6 +50,12 @@ fn result_from_http(
     // Relative links belong to the document actually served, after redirects.
     let base = final_url_or(&response, resolved_url);
     let (title, items) = parse_feed_bytes(&response.content, source_id, base, now)?;
+    // An untitled feed is named after the address the user knows, not the redirect.
+    let title = if title == base {
+        resolved_url.to_string()
+    } else {
+        title
+    };
     Ok(FeedFetchResult {
         title,
         items,
@@ -148,6 +154,7 @@ async fn try_candidates(
     now: Timestamp,
     failure: FeedError,
 ) -> Result<FeedFetchResult, FeedError> {
+    let mut temporary_failure = None;
     for candidate in candidates {
         if cancel.is_cancelled() {
             return Err(FeedError::Cancelled);
@@ -163,17 +170,26 @@ async fn try_candidates(
         )
         .await
         {
-            Ok(result) => {
+            Ok(mut result) => {
                 info!("Auto-discovery: feed trovato a {candidate}");
+                if temporary_failure.is_some() {
+                    // A better candidate may be back later: do not settle on this one.
+                    result.resolved_url.clear();
+                    result.etag.clear();
+                    result.last_modified.clear();
+                }
                 return Ok(result);
             }
             Err(err) if err.stops_discovery() => return Err(err),
             Err(err) => {
                 debug!("Candidato {candidate} non utilizzabile: {err}");
+                if err.is_transient() {
+                    temporary_failure.get_or_insert(err);
+                }
             }
         }
     }
-    Err(failure)
+    Err(temporary_failure.unwrap_or(failure))
 }
 
 async fn fetch_candidate(
