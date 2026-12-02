@@ -3,6 +3,7 @@
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{Space, button, column, container, mouse_area, opaque, row, text, text_input};
 use iced::{Alignment, Background, Border, Color, Element, Font, Length, Shadow, font};
+use na_core::constants::UIConstraints;
 use suite_ui::{
     NeuKind, NeuSurface, ThemeTokens, neu_inset, neu_raised_soft, neu_raised_strong, styles,
 };
@@ -39,6 +40,12 @@ pub fn scaled_px(base: f32, font_scale: f32) -> f32 {
     (base * font_scale).round().max(8.0)
 }
 
+/// Size of a box holding text: the design leaves room for the automatic scaling of
+/// wide windows, and grows beyond that only with the size chosen by the user.
+pub fn fit_text(base: f32, font_scale: f32) -> f32 {
+    (base * (font_scale / UIConstraints::MAX_VIEWPORT_TEXT_SCALE).max(1.0)).round()
+}
+
 /// Neumorphic button.
 #[allow(clippy::too_many_arguments)]
 pub fn neu_btn<'a, Message: Clone + 'a>(
@@ -66,7 +73,7 @@ pub fn neu_btn<'a, Message: Clone + 'a>(
     )
     .width(Length::Fill)
     .height(Length::Fill)
-    .padding([0, 6])
+    .padding([0, 2])
     .style(move |_theme, status| {
         let mut tc = if accent {
             ThemeTokens::ACCENT
@@ -359,14 +366,22 @@ pub fn toast_overlay<'a, Message: 'a>(
     });
 
     let texts = column![
-        text(elide_right(title, 280.0, 7.2 * font_scale))
-            .size(scaled_px(13.0, font_scale))
-            .font(font_bold())
-            .color(ThemeTokens::TEXT),
-        text(elide_right(message, 520.0, 6.2 * font_scale))
-            .size(scaled_px(11.0, font_scale))
-            .font(font_regular())
-            .color(ThemeTokens::MUTED),
+        text(elide_right(
+            title,
+            fit_text(280.0, font_scale),
+            7.2 * font_scale
+        ))
+        .size(scaled_px(13.0, font_scale))
+        .font(font_bold())
+        .color(ThemeTokens::TEXT),
+        text(elide_right(
+            message,
+            fit_text(520.0, font_scale),
+            6.2 * font_scale
+        ))
+        .size(scaled_px(11.0, font_scale))
+        .font(font_regular())
+        .color(ThemeTokens::MUTED),
     ]
     .spacing(4)
     .width(Length::Fill);
@@ -379,8 +394,8 @@ pub fn toast_overlay<'a, Message: 'a>(
             .height(Length::Fill),
         NeuKind::RaisedSoft,
     )
-    .width(Length::Fixed(330.0))
-    .height(Length::Fixed(86.0))
+    .width(Length::Fixed(fit_text(330.0, font_scale)))
+    .height(Length::Fixed(fit_text(86.0, font_scale)))
     .padding([12, 14])
     .radius(ThemeTokens::CONTROL_RADIUS)
     .focused(!is_error);
@@ -439,7 +454,14 @@ fn char_width_ratio(c: char) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::elide_right;
+    use super::{elide_right, fit_text};
+
+    #[test]
+    fn boxes_grow_only_with_the_chosen_text_size() {
+        assert_eq!(fit_text(72.0, 0.8), 72.0);
+        assert_eq!(fit_text(72.0, 1.16), 72.0);
+        assert_eq!(fit_text(72.0, 1.74), 108.0);
+    }
 
     #[test]
     fn elision_depends_on_glyph_widths() {

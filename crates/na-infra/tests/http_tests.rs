@@ -101,8 +101,9 @@ async fn a_broken_candidate_does_not_stop_discovery() {
     });
     let result = fetch(&format!("http://{addr}/")).await.unwrap();
     assert_eq!(result.title, "Locale");
-    // The broken candidate came first and may recover: the other is not remembered.
-    assert_eq!(result.resolved_url, "");
+    // The broken candidate came first and may recover: the other is not definitive.
+    assert_eq!(result.resolved_url, format!("http://{addr}/buono"));
+    assert!(result.provisional);
 }
 
 #[tokio::test]

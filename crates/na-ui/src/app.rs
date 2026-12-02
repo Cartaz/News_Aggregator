@@ -50,13 +50,13 @@ use tracing::{error, info};
 
 use crate::icons::{APP_ICON_SVG, AccentIconCache, build_window_icon};
 use crate::widgets::{
-    ACCENT_BORDER, ACCENT_LINE, TEXT_MUTED, divider_line, elide_right, font_bold, font_mono,
-    font_regular, font_semibold, modal_surface, neu_btn, neu_icon_btn, neu_text_field, neu_toggle,
-    scaled_px, toast_overlay,
+    ACCENT_BORDER, ACCENT_LINE, TEXT_MUTED, divider_line, elide_right, fit_text, font_bold,
+    font_mono, font_regular, font_semibold, modal_surface, neu_btn, neu_icon_btn, neu_text_field,
+    neu_toggle, scaled_px, toast_overlay,
 };
 
-/// Article row height (72) plus its divider (1).
-const ROW_PITCH: f32 = 73.0;
+/// Article row height at the default text size, without its divider.
+const ROW_HEIGHT: f32 = 72.0;
 
 #[derive(Debug, Clone)]
 pub struct AppFlags {
@@ -402,13 +402,22 @@ impl NewsApp {
     }
 
     fn effective_sidebar_width(&self) -> f32 {
-        if self.dense_layout() {
-            210.0
+        let fs = self.font_scale();
+        let width = if self.dense_layout() {
+            fit_text(210.0, fs)
         } else if self.compact_layout() {
-            220.0
+            fit_text(220.0, fs)
         } else {
             self.sidebar_width
-        }
+                .max(fit_text(UIConstraints::SOURCE_LIST_MIN_WIDTH as f32, fs))
+        };
+        // The three inspector buttons must keep their labels on one line.
+        width.max((132.0 * fs + 80.0).round())
+    }
+
+    /// Article row height plus its divider.
+    fn row_pitch(&self) -> f32 {
+        fit_text(ROW_HEIGHT, self.font_scale()) + 1.0
     }
 
     fn sync_all(&mut self) -> Task<Message> {
@@ -844,13 +853,18 @@ impl NewsApp {
             Message::SidebarDragStart => {
                 self.sidebar_dragging = true;
                 self.sidebar_drag_anchor_x = None;
-                self.sidebar_drag_start_width = self.sidebar_width;
+                // Start from what is on screen: large text can widen the sidebar.
+                self.sidebar_drag_start_width =
+                    self.sidebar_width.max(self.effective_sidebar_width());
                 Task::none()
             }
             Message::SidebarMouseMoved(x) => {
                 if self.sidebar_dragging {
                     let anchor = *self.sidebar_drag_anchor_x.get_or_insert(x);
                     let delta = x - anchor;
+                    if delta == 0.0 {
+                        return Task::none();
+                    }
                     self.sidebar_width = (self.sidebar_drag_start_width + delta).clamp(
                         UIConstraints::SOURCE_LIST_MIN_WIDTH as f32,
                         UIConstraints::SOURCE_LIST_MAX_WIDTH as f32,
@@ -878,7 +892,8 @@ impl NewsApp {
                 Task::none()
             }
             Message::SidebarStepResize(delta) => {
-                let w = ((self.sidebar_width.round() as i32) + delta).clamp(
+                let shown = self.sidebar_width.max(self.effective_sidebar_width());
+                let w = ((shown.round() as i32) + delta).clamp(
                     UIConstraints::SOURCE_LIST_MIN_WIDTH,
                     UIConstraints::SOURCE_LIST_MAX_WIDTH,
                 );
@@ -1472,8 +1487,9 @@ impl NewsApp {
     }
 
     fn ensure_article_row_visible(&mut self, row_idx: usize) -> Task<Message> {
-        let row_top = row_idx as f32 * ROW_PITCH;
-        let row_bottom = row_top + ROW_PITCH;
+        let row_pitch = self.row_pitch();
+        let row_top = row_idx as f32 * row_pitch;
+        let row_bottom = row_top + row_pitch;
         let view_top = self.article_scroll_y;
         let view_bottom = view_top + self.article_viewport_h;
 
@@ -1679,6 +1695,7 @@ impl NewsApp {
         } else {
             245.0
         };
+        let brand_w = fit_text(brand_w, fs);
 
         let logo_content: Element<'_, Message> = match self.icons.app_header() {
             Some(h) => iced_image(h).width(22).height(22).into(),
@@ -1711,10 +1728,12 @@ impl NewsApp {
             column![
                 text(elide_right(AppMeta::DISPLAY_NAME, brand_w - 58.0, 9.0 * fs))
                     .size(scaled_px(16.0, fs))
+                    .wrapping(text::Wrapping::None)
                     .font(font_semibold())
                     .color(ThemeTokens::TEXT),
                 text(elide_right(&self.scope_title, brand_w - 58.0, 6.2 * fs))
                     .size(scaled_px(11.0, fs))
+                    .wrapping(text::Wrapping::None)
                     .font(font_regular())
                     .color(ThemeTokens::MUTED),
             ]
@@ -1761,8 +1780,8 @@ impl NewsApp {
                 .align_x(Horizontal::Center)
                 .align_y(Vertical::Center),
             )
-            .width(Length::Fixed(48.0))
-            .height(Length::Fixed(25.0))
+            .width(Length::Fixed(fit_text(48.0, fs)))
+            .height(Length::Fixed(fit_text(25.0, fs)))
             .radius(12.0);
             search_row = search_row.push(kbd_pill);
         }
@@ -1874,11 +1893,12 @@ impl NewsApp {
             header_col = header_col.push(segs);
         }
 
+        let height = fit_text(76.0, fs);
         neu_raised_strong(header_col)
             .width(Length::Fill)
-            .height(Length::Fixed(76.0))
+            .height(Length::Fixed(height))
             .padding(iced::Padding {
-                top: 12.0,
+                top: 12.0 + (height - 76.0) / 2.0,
                 right: if compact { 14.0 } else { 18.0 },
                 bottom: 6.0,
                 left: if compact { 16.0 } else { 20.0 },
@@ -1915,10 +1935,10 @@ impl NewsApp {
             ),
         ]
         .align_y(Alignment::Center)
-        .height(Length::Fixed(48.0));
+        .height(Length::Fixed(fit_text(48.0, fs)));
 
         let mut list_col = column![].spacing(2).width(Length::Fill);
-        let row_title_w = (sidebar_w - pad * 2.0 - 88.0).max(60.0);
+        let row_title_w = (sidebar_w - pad * 2.0 - 58.0 - fit_text(30.0, fs)).max(60.0);
 
         for (idx, row_data) in self.source_rows.iter().enumerate() {
             if row_data.first_feed {
@@ -1983,8 +2003,8 @@ impl NewsApp {
                 .align_x(Horizontal::Center)
                 .align_y(Vertical::Center),
             )
-            .width(Length::Fixed(30.0))
-            .height(Length::Fixed(23.0))
+            .width(Length::Fixed(fit_text(30.0, fs)))
+            .height(Length::Fixed(fit_text(23.0, fs)))
             .radius(11.0);
 
             let row_inner = row![
@@ -2016,7 +2036,7 @@ impl NewsApp {
                 container(
                     neu_inset(row_inner)
                         .width(Length::Fill)
-                        .height(Length::Fixed(43.0))
+                        .height(Length::Fixed(fit_text(43.0, fs)))
                         .padding([0, 10])
                         .radius(ThemeTokens::SMALL_RADIUS),
                 )
@@ -2032,7 +2052,7 @@ impl NewsApp {
             } else {
                 container(row_inner)
                     .width(Length::Fill)
-                    .height(Length::Fixed(43.0))
+                    .height(Length::Fixed(fit_text(43.0, fs)))
                     .padding([0, 10])
                     .into()
             };
@@ -2078,7 +2098,7 @@ impl NewsApp {
                         neu_btn(
                             "Aggiorna",
                             Length::Fill,
-                            30.0,
+                            fit_text(30.0, fs),
                             ThemeTokens::SMALL_RADIUS,
                             scaled_px(10.0, fs),
                             false,
@@ -2088,7 +2108,7 @@ impl NewsApp {
                         neu_btn(
                             "Modifica",
                             Length::Fill,
-                            30.0,
+                            fit_text(30.0, fs),
                             ThemeTokens::SMALL_RADIUS,
                             scaled_px(10.0, fs),
                             false,
@@ -2098,7 +2118,7 @@ impl NewsApp {
                         neu_btn(
                             "Rimuovi",
                             Length::Fill,
-                            30.0,
+                            fit_text(30.0, fs),
                             ThemeTokens::SMALL_RADIUS,
                             scaled_px(10.0, fs),
                             false,
@@ -2113,7 +2133,7 @@ impl NewsApp {
                 .width(Length::Fill),
             )
             .width(Length::Fill)
-            .height(Length::Fixed(94.0))
+            .height(Length::Fixed((94.0 * fs.max(1.0)).round()))
             .padding(11)
             .radius(ThemeTokens::CONTROL_RADIUS);
 
@@ -2208,7 +2228,7 @@ impl NewsApp {
 
         let sub_header = neu_raised_soft(sub_row)
             .width(Length::Fill)
-            .height(Length::Fixed(70.0))
+            .height(Length::Fixed((70.0 * fs.max(1.0)).round()))
             .padding([8, 18])
             .radius(ThemeTokens::CARD_RADIUS);
 
@@ -2280,17 +2300,18 @@ impl NewsApp {
         } else {
             // Windowed virtualization: only build & shape `[first - 2 .. last + 2]` visible rows
             // so 200-500 articles never bloat cosmic-text caches or layout time.
+            let row_pitch = self.row_pitch();
             let total_rows = self.visible_articles.len();
-            let max_scroll_y = (total_rows as f32 * ROW_PITCH - self.article_viewport_h).max(0.0);
+            let max_scroll_y = (total_rows as f32 * row_pitch - self.article_viewport_h).max(0.0);
             let clamped_scroll_y = self.article_scroll_y.clamp(0.0, max_scroll_y);
-            let first = ((clamped_scroll_y / ROW_PITCH).floor() as usize).saturating_sub(2);
-            let visible_slots = ((self.article_viewport_h / ROW_PITCH).ceil() as usize) + 5;
+            let first = ((clamped_scroll_y / row_pitch).floor() as usize).saturating_sub(2);
+            let visible_slots = ((self.article_viewport_h / row_pitch).ceil() as usize) + 5;
             let end = (first + visible_slots).min(total_rows);
             let start = first.min(end);
 
             let mut col = column![].spacing(0).width(Length::Fill);
             if start > 0 {
-                col = col.push(Space::with_height(Length::Fixed(start as f32 * ROW_PITCH)));
+                col = col.push(Space::with_height(Length::Fixed(start as f32 * row_pitch)));
             }
 
             for (idx, row_data) in self.visible_articles[start..end]
@@ -2362,7 +2383,7 @@ impl NewsApp {
                     row![
                         text(elide_right(
                             &row_data.source_title,
-                            inner_w - 90.0,
+                            inner_w - fit_text(90.0, fs),
                             6.4 * fs
                         ))
                         .size(scaled_px(10.0, fs))
@@ -2386,7 +2407,7 @@ impl NewsApp {
                     container(
                         neu_inset(item_content)
                             .width(Length::Fill)
-                            .height(Length::Fixed(68.0))
+                            .height(Length::Fixed(fit_text(ROW_HEIGHT, fs) - 4.0))
                             .padding([10, 12])
                             .radius(ThemeTokens::SMALL_RADIUS),
                     )
@@ -2403,7 +2424,7 @@ impl NewsApp {
                 } else {
                     container(item_content)
                         .width(Length::Fill)
-                        .height(Length::Fixed(72.0))
+                        .height(Length::Fixed(fit_text(ROW_HEIGHT, fs)))
                         .padding([12, 12])
                         .into()
                 };
@@ -2418,7 +2439,7 @@ impl NewsApp {
             let trailing = total_rows.saturating_sub(end);
             if trailing > 0 {
                 col = col.push(Space::with_height(Length::Fixed(
-                    trailing as f32 * ROW_PITCH,
+                    trailing as f32 * row_pitch,
                 )));
             }
 
@@ -2500,10 +2521,18 @@ impl NewsApp {
             .height(Length::Fill)
             .style(styles::neu_scrollbar);
 
+            // Larger labels share the whole row instead of overflowing fixed buttons.
+            let action_w = |base: f32| {
+                if fit_text(base, fs) > base {
+                    Length::Fill
+                } else {
+                    Length::Fixed(base)
+                }
+            };
             let actions = row![
                 neu_btn(
                     "Apri nel browser",
-                    Length::Fixed(164.0),
+                    action_w(164.0),
                     42.0,
                     14.0,
                     scaled_px(13.0, fs),
@@ -2517,7 +2546,7 @@ impl NewsApp {
                     } else {
                         "Segna come letto"
                     },
-                    Length::Fixed(148.0),
+                    action_w(148.0),
                     42.0,
                     14.0,
                     scaled_px(13.0, fs),
@@ -2615,7 +2644,7 @@ impl NewsApp {
                             } else {
                                 "Aggiungi feed"
                             },
-                            Length::Fixed(140.0),
+                            Length::Fixed(fit_text(140.0, fs)),
                             42.0,
                             14.0,
                             scaled_px(13.0, fs),

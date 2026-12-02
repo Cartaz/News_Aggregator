@@ -21,6 +21,8 @@ pub struct FeedFetchResult {
     pub etag: String,
     pub last_modified: String,
     pub not_modified: bool,
+    /// A better candidate failed temporarily: use this one only for a while.
+    pub provisional: bool,
 }
 
 fn final_url_or<'a>(response: &'a HttpFetchResult, requested: &'a str) -> &'a str {
@@ -45,6 +47,7 @@ fn result_from_http(
             etag: response.etag,
             last_modified: response.last_modified,
             not_modified: true,
+            provisional: false,
         });
     }
     // Relative links belong to the document actually served, after redirects.
@@ -63,6 +66,7 @@ fn result_from_http(
         etag: response.etag,
         last_modified: response.last_modified,
         not_modified: false,
+        provisional: false,
     })
 }
 
@@ -172,12 +176,7 @@ async fn try_candidates(
         {
             Ok(mut result) => {
                 info!("Auto-discovery: feed trovato a {candidate}");
-                if temporary_failure.is_some() {
-                    // A better candidate may be back later: do not settle on this one.
-                    result.resolved_url.clear();
-                    result.etag.clear();
-                    result.last_modified.clear();
-                }
+                result.provisional = temporary_failure.is_some();
                 return Ok(result);
             }
             Err(err) if err.stops_discovery() => return Err(err),

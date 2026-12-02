@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use na_core::constants::FeedDefaults;
 use na_core::error::FeedError;
 use na_core::feed_serializer::{deserialize_catalog_str, serialize_catalog};
@@ -60,11 +60,25 @@ pub struct RefreshAllReport {
     pub errors: Vec<String>,
 }
 
+/// How long a provisional feed is used before looking for the main one again.
+const PROVISIONAL_FEED_LIFETIME: SignedDuration = SignedDuration::from_hours(1);
+
+/// Second-choice feed used while the main one is temporarily broken. Kept in
+/// memory only, so it never replaces the main feed for good.
+#[derive(Clone)]
+struct ProvisionalFeed {
+    url: String,
+    etag: String,
+    last_modified: String,
+    retry_at: Timestamp,
+}
+
 struct CatalogState {
     /// Insertion order of `sources`.
     order: Vec<String>,
     sources: HashMap<String, FeedSource>,
     source_epochs: HashMap<String, u64>,
+    provisional_feeds: HashMap<String, ProvisionalFeed>,
     next_source_epoch: u64,
     max_items_per_feed: usize,
     dirty_generation: u64,
@@ -80,6 +94,7 @@ impl CatalogState {
             order: Vec::new(),
             sources: HashMap::new(),
             source_epochs: HashMap::new(),
+            provisional_feeds: HashMap::new(),
             next_source_epoch: 0,
             max_items_per_feed: FeedDefaults::MAX_ITEMS_PER_FEED,
             dirty_generation: 0,
@@ -377,6 +392,7 @@ impl FeedManager {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.persisted_generation = st.persisted_generation.max(generation);
             st.sources.remove(source_id);
+            st.provisional_feeds.remove(source_id);
             st.source_epochs.remove(source_id);
             st.order.retain(|id| id != source_id);
         }
@@ -637,7 +653,13 @@ impl FeedManager {
             .await
     }
 
-    fn store_fetch_metadata(source: &mut FeedSource, result: &FeedFetchResult) {
+    fn store_fetch_metadata(source: &mut FeedSource, result: &FeedFetchResult, provisional: bool) {
+        if provisional {
+            source.resolved_feed_url.clear();
+            source.http_etag.clear();
+            source.http_last_modified.clear();
+            return;
+        }
         source.resolved_feed_url =
             if !result.resolved_url.is_empty() && result.resolved_url != source.url {
                 result.resolved_url.clone()
@@ -666,15 +688,25 @@ impl FeedManager {
         if cancel.is_cancelled() {
             return Err(FeedError::Cancelled);
         }
-        let (mut source, epoch) = {
+        let (mut source, epoch, in_use) = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let src = st
+            let mut src = st
                 .sources
                 .get(source_id)
                 .cloned()
                 .ok_or_else(|| FeedError::NotFound(source_id.to_string()))?;
             let ep = st.source_epochs.get(source_id).copied().unwrap_or(0);
-            (src, ep)
+            let in_use = st
+                .provisional_feeds
+                .get(source_id)
+                .filter(|feed| now < feed.retry_at)
+                .cloned();
+            if let Some(feed) = &in_use {
+                src.resolved_feed_url = feed.url.clone();
+                src.http_etag = feed.etag.clone();
+                src.http_last_modified = feed.last_modified.clone();
+            }
+            (src, ep, in_use)
         };
 
         self.emit(FeedEvent::FeedRefreshStarted {
@@ -695,6 +727,7 @@ impl FeedManager {
                 let stale = {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     if st.is_current(source_id, epoch) {
+                        st.provisional_feeds.remove(source_id);
                         if let Some(current) = st.sources.get_mut(source_id) {
                             // `last_error` stays in memory only (does NOT mark dirty).
                             current.last_error = err.to_string();
@@ -747,6 +780,20 @@ impl FeedManager {
             Some(filtered)
         };
 
+        let provisional = if result.provisional {
+            Some(now + PROVISIONAL_FEED_LIFETIME)
+        } else {
+            in_use
+                .filter(|feed| feed.url == result.resolved_url)
+                .map(|feed| feed.retry_at)
+        }
+        .map(|retry_at| ProvisionalFeed {
+            url: result.resolved_url.clone(),
+            etag: result.etag.clone(),
+            last_modified: result.last_modified.clone(),
+            retry_at,
+        });
+
         let commit = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if !st.is_current(source_id, epoch) {
@@ -759,7 +806,7 @@ impl FeedManager {
                         current.http_etag.clone(),
                         current.http_last_modified.clone(),
                     );
-                    Self::store_fetch_metadata(current, &result);
+                    Self::store_fetch_metadata(current, &result, provisional.is_some());
                     current.last_updated = Some(now);
                     current.last_error.clear();
                     let meta_changed = prev_meta
@@ -773,11 +820,19 @@ impl FeedManager {
                     if current.title.is_empty() || current.title == current.url {
                         current.title = result.title.clone();
                     }
-                    Self::store_fetch_metadata(current, &result);
+                    Self::store_fetch_metadata(current, &result, provisional.is_some());
                     let bn = current.replace_items(visible_items.unwrap_or_default(), now);
                     (bn, true)
                 };
                 let committed_source = current.clone();
+                match provisional {
+                    Some(feed) => {
+                        st.provisional_feeds.insert(source_id.to_string(), feed);
+                    }
+                    None => {
+                        st.provisional_feeds.remove(source_id);
+                    }
+                }
                 if changed {
                     st.dirty_generation += 1;
                 }
