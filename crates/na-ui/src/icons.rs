@@ -1,4 +1,4 @@
-//! Monochrome `#FF6600` tinted icon cache (`AccentIcon.qml` parity), crisp inline
+//! Monochrome `#FF6600` tinted icon cache, crisp inline
 //! vector UI glyphs (zero font-fallback tofu), and window icon builder.
 //!
 //! All `iced::widget::image::Handle`s are rasterized once and cached so `view()`
@@ -9,7 +9,8 @@ use std::path::Path;
 
 use iced::widget::image as iced_image;
 use iced::window;
-use tiny_skia::{Pixmap, Transform};
+use na_infra::desktop::rasterize_svg;
+use na_infra::icon_image::decode_scaled_rgba;
 
 pub const APP_ICON_SVG: &[u8] = include_bytes!("../../../assets/icons/news-aggregator.svg");
 
@@ -118,21 +119,6 @@ impl AccentIconCache {
     }
 }
 
-fn rasterize_svg(svg_bytes: &[u8], width: u32, height: u32) -> Option<Pixmap> {
-    let opts = resvg::usvg::Options::default();
-    let tree = resvg::usvg::Tree::from_data(svg_bytes, &opts).ok()?;
-    let mut pm = Pixmap::new(width, height)?;
-    let size = tree.size();
-    let sx = width as f32 / size.width().max(1.0);
-    let sy = height as f32 / size.height().max(1.0);
-    let scale = sx.min(sy);
-    let tx = (width as f32 - size.width() * scale) * 0.5;
-    let ty = (height as f32 - size.height() * scale) * 0.5;
-    let transform = Transform::from_scale(scale, scale).post_translate(tx, ty);
-    resvg::render(&tree, transform, &mut pm.as_mut());
-    Some(pm)
-}
-
 fn tint_svg(
     svg_bytes: &[u8],
     size: u32,
@@ -153,22 +139,10 @@ fn tint_svg(
 
 fn tint_file_icon(path: &Path, size: u32, opacity: f32) -> Option<iced_image::Handle> {
     let bytes = std::fs::read(path).ok()?;
-    if path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
-    {
-        return tint_svg(&bytes, size, ACCENT_RGB, opacity);
-    }
-
-    let img = image::load_from_memory(&bytes).ok()?;
-    let resized = img.resize(size, size, image::imageops::FilterType::Lanczos3);
-    let rgba_img = resized.into_rgba8();
-    let (w, h) = rgba_img.dimensions();
-    let mut out = Vec::with_capacity((w as usize) * (h as usize) * 4);
-    for px in rgba_img.pixels() {
-        // Luminance-preserving monochrome colorization matching Qt Quick MultiEffect
-        // (`colorization: 1.0; colorizationColor: #ff6600`).
+    let (w, h, rgba) = decode_scaled_rgba(&bytes, size)?;
+    let mut out = Vec::with_capacity(rgba.len());
+    for px in rgba.as_chunks::<4>().0 {
+        // Luminance-preserving monochrome colorization.
         let luma =
             (0.299 * (px[0] as f32) + 0.587 * (px[1] as f32) + 0.114 * (px[2] as f32)) / 255.0;
         let a = ((px[3] as f32) * opacity).round().clamp(0.0, 255.0) as u8;

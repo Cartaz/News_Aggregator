@@ -1,9 +1,11 @@
-//! XDG directory layout matching Python `config/constants.py::Paths`.
+//! XDG directory layout and safekeeping of unreadable user files.
 
+use std::io;
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use na_core::constants::AppMeta;
-use suite_platform::{PlatformError, XdgPaths, ensure_dir_0700};
+use suite_platform::{PlatformError, XdgPaths, atomic_write_bytes, ensure_dir_0700};
 
 #[derive(Debug, Clone)]
 pub struct AppPaths {
@@ -53,4 +55,37 @@ impl AppPaths {
         ensure_dir_0700(&self.site_icon_cache_dir)?;
         Ok(())
     }
+}
+
+/// Copy a damaged user file next to itself before anything can overwrite it.
+///
+/// The name depends on the file's modification time, so restarting with the same
+/// damaged file does not pile up copies.
+pub fn back_up_damaged_file(path: &Path) -> io::Result<PathBuf> {
+    let content = std::fs::read(path)?;
+    let modified = std::fs::metadata(path)?
+        .modified()?
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |age| age.as_secs());
+    let mut base = path.as_os_str().to_os_string();
+    base.push(format!(".corrupt-{modified}"));
+
+    for attempt in 0..100 {
+        let mut name = base.clone();
+        if attempt > 0 {
+            name.push(format!("-{attempt}"));
+        }
+        let backup = PathBuf::from(name);
+        match std::fs::read(&backup) {
+            Ok(existing) if existing == content => return Ok(backup),
+            // Another damaged version saved within the same second.
+            Ok(_) => continue,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                atomic_write_bytes(&backup, &content, 0o600).map_err(io::Error::other)?;
+                return Ok(backup);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::other("troppe copie del file danneggiato"))
 }

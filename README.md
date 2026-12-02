@@ -1,15 +1,16 @@
-# News Aggregator (v2.0.0 — Native Rust)
+# News Aggregator
 
-Aggregatore desktop **RSS/Atom esclusivamente testuale** per Linux / KDE Plasma Wayland, riscritto integralmente in **Rust nativo** con interfaccia **Dark Neumorphism** (`iced::daemon` + `tiny-skia` su `wl_shm` tramite [`Cartaz/rust-suite-common`](https://github.com/Cartaz/rust-suite-common)).
+Aggregatore desktop **RSS/Atom esclusivamente testuale** per Linux / KDE Plasma Wayland, scritto in **Rust** con interfaccia **Dark Neumorphism** (`iced::daemon` + `tiny-skia` su `wl_shm` tramite [`Cartaz/rust-suite-common`](https://github.com/Cartaz/rust-suite-common)).
 
 ## Caratteristiche Principali
 
 - **Solo testo puro**: nessun rendering HTML/Markdown/RichText, nessuna immagine o pubblicità inline.
-- **Compatibilità al 100% con i dati utente esistenti**: legge e preserva `$XDG_CONFIG_HOME/news-aggregator/settings.json`, `$XDG_DATA_HOME/news-aggregator/feeds.json`, `$XDG_DATA_HOME/news-aggregator/site-icons/` e `$XDG_STATE_HOME/news-aggregator/app.log` senza migrazioni distruttive.
+- **Compatibilità al 100% con i dati utente esistenti**: legge e preserva `$XDG_CONFIG_HOME/news-aggregator/settings.json`, `$XDG_DATA_HOME/news-aggregator/feeds.json`, `$XDG_DATA_HOME/news-aggregator/site-icons/` e `$XDG_STATE_HOME/news-aggregator/app.log` senza migrazioni distruttive. Un file danneggiato viene copiato in `<nome>.corrupt-<data>` prima di essere riscritto.
+- **Istanza unica**: un secondo avvio mostra la finestra già aperta, così due processi non si sovrascrivono i dati.
 - **Identità articoli deterministica (SHA-1)**: priorità `guid` → URL canonico (senza frammenti né parametri di tracking `utm_*`, `fbclid`, `gclid`, `dclid`, `mc_cid`, `mc_eid`) → fallback titolo/data UTC; articoli senza data non risalgono mai in cima (`min(new, old)`).
 - **Persistenza a due velocità**: mutazioni catalogo (`add`/`remove`/`update_feed`) scritte atomicamente prima del commit; refresh e stato letto con debounce `2.0 s`, batching su `refresh_all` e flush obbligatorio su shutdown.
-- **HTTP moderno con fallback WAF pigro**: `reqwest` (`rustls`, `gzip`, `deflate`, `brotli`, connection pooling, conditional `ETag`/`Last-Modified` e HTTP `304`, limite streaming `10 MiB`, cancellazione istantanea via `CancellationToken`) con tier-2 fallback pigro solo su `403`/`503`, challenge Cloudflare o errori TLS.
-- **Auto-discovery feed & favicon monocromatiche**: `<link rel="alternate">`, fallback `<a>` stesso sito, percorsi root standard, override Bloomberg / The Economist, cache favicon con sniffing magic-byte, sentinella `.miss` (TTL `6 h`) e colorizzazione monocromatica `#FF6600` luminance-preserving.
+- **HTTP moderno con fallback WAF pigro**: `reqwest` (`rustls`, `gzip`, `deflate`, `brotli`, connection pooling, conditional `ETag`/`Last-Modified` e HTTP `304`, limite streaming `10 MiB`, cancellazione istantanea via `CancellationToken`) con fallback pigro a `curl` solo su `403`/`503`, challenge Cloudflare o errori TLS. I certificati sono verificati contro le radici di sistema.
+- **Auto-discovery feed & favicon monocromatiche**: `<link rel="alternate">`, fallback `<a>` stesso sito, percorsi root standard, override Bloomberg / The Economist, cache favicon solo raster (`png`, `ico`, `gif`, `jpg`, massimo `1024×1024`; niente SVG o WebP), sentinella `.miss` (TTL `6 h`) e colorizzazione monocromatica `#FF6600` luminance-preserving.
 - **System Tray StatusNotifierItem & Close-to-Tray**: badge dinamico `64×64` ARGB32 (`0..99+` in `#FF6600` con contorno `#141414`), notifiche desktop D-Bus (`org.freedesktop.Notifications`) e chiusura finestra nel tray con rilascio completo del framebuffer Wayland (**~12.2 MiB PSS**).
 
 ## Architettura Workspace
@@ -41,6 +42,30 @@ News_Aggregator/
 | `Alt+←` / `Alt+→` | Ridimensiona pannello sorgenti |
 | `Esc` | Chiudi modale attivo |
 
+## Opzioni e Configurazione
+
+| Opzione | Effetto |
+|---|---|
+| `--start-hidden` | Parte nel tray (se il tray non c'è, apre la finestra) |
+| `--no-tray` | Non registra l'icona nel tray |
+| `--no-autostart` | Non aggiorna i feed all'avvio |
+| `--bench-core` | Misura la pipeline di parsing e termina |
+
+| Variabile | Effetto |
+|---|---|
+| `NEWS_AGGREGATOR_LOG_LEVEL` | Livello del log: `ERROR`, `WARNING`, `INFO` (predefinito), `DEBUG`, `TRACE` |
+| `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME` | Cartelle di impostazioni, dati e log |
+| `TOKIO_WORKER_THREADS`, `RAYON_NUM_THREADS`, `MALLOC_ARENA_MAX` | Limiti di thread e memoria (predefinito `2`) |
+
+Quasi tutte le impostazioni si modificano dall'applicazione. Solo in `settings.json`: `max_items_per_feed` (da `1` a `500`, predefinito `50`), il numero di articoli conservati per feed. Gli articoli più vecchi di 48 ore non vengono mostrati.
+
+Da «Modifica feed» si può escludere una sorgente dagli aggiornamenti (compare «In pausa»).
+
+## Requisiti
+
+- Compilazione: Rust ≥ 1.89, `pkg-config`, `libxkbcommon`, `wayland` (su Debian/Ubuntu `pkg-config libxkbcommon-dev libwayland-dev`).
+- Esecuzione: sessione Wayland, certificati di sistema (`ca-certificates`), `xdg-open` per aprire gli articoli, `curl` ≥ 7.63 per il fallback (opzionale), un tray StatusNotifierItem (opzionale).
+
 ## Compilazione e Installazione
 
 ```bash
@@ -54,7 +79,7 @@ cargo build --release --locked
 ./target/release/news-aggregator
 ```
 
-## Benchmark Comparativo (CachyOS / KDE Plasma Wayland)
+## Benchmark della v2.0.0 (CachyOS / KDE Plasma Wayland)
 
 | Metrica | Prima (Python / PySide6) | Dopo (Rust v2.0.0) | Miglioramento |
 |---|---:|---:|---:|
@@ -66,3 +91,7 @@ cargo build --release --locked
 | Thread OS (finestra / tray) | `22` | **`8 / 5`** | **-64% / -77%** |
 | CPU idle (finestra aperta) | `12.5%` | **`0.00%`** | **0% idle** |
 | Spazio su disco (`.venv` vs binario `--release`) | `492 MiB` | **`13 MiB`** | **37.8× più leggero** |
+
+## Licenza
+
+[GPL-3.0-or-later](LICENSE).

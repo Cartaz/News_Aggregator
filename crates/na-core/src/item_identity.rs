@@ -1,6 +1,6 @@
 //! Deterministic source/article identity and URL canonicalization.
 //!
-//! 100% SHA-1 compatible with Python `core/item_identity.py` and `core/models.py`.
+//! IDs are persisted in `feeds.json`: changing any rule here makes known articles look new.
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
@@ -35,9 +35,42 @@ pub fn make_feed_id(url: &str) -> String {
     sha1_hex(url)[..12].to_string()
 }
 
-/// Normalize a URL without altering its semantically meaningful parts.
-///
-/// Matches Python `urllib.parse.urlsplit` + `parse_qsl` + `urlencode` + `urlunsplit`:
+fn is_tracking_key(key: &str) -> bool {
+    TRACKING_KEYS
+        .iter()
+        .any(|known| key.eq_ignore_ascii_case(known))
+}
+
+/// Remove tracking parameters from a link meant to be opened, leaving every
+/// other byte (encoding, fragment, parameter order) untouched.
+pub fn strip_tracking_params(raw_url: &str) -> String {
+    let value = raw_url.trim();
+    let (without_fragment, fragment) = match value.split_once('#') {
+        Some((before, fragment)) => (before, Some(fragment)),
+        None => (value, None),
+    };
+    let Some((base, query)) = without_fragment.split_once('?') else {
+        return value.to_string();
+    };
+    let is_tracked = |pair: &str| is_tracking_key(pair.split('=').next().unwrap_or(""));
+    if !query.split('&').any(is_tracked) {
+        return value.to_string();
+    }
+
+    let kept: Vec<&str> = query.split('&').filter(|pair| !is_tracked(pair)).collect();
+    let mut out = base.to_string();
+    if !kept.is_empty() {
+        out.push('?');
+        out.push_str(&kept.join("&"));
+    }
+    if let Some(fragment) = fragment {
+        out.push('#');
+        out.push_str(fragment);
+    }
+    out
+}
+
+/// Normalize a URL into a stable identity key (not meant to be opened):
 /// - Trims whitespace; returns `""` if empty.
 /// - Requires scheme and non-empty netloc/hostname, else returns trimmed input unchanged.
 /// - Lowercases scheme and hostname.
@@ -67,7 +100,7 @@ pub fn canonicalize_url(raw_url: &str) -> String {
         return value.to_string();
     }
 
-    // Strip fragment first (Python urlsplit splits '#' before '?')
+    // Strip the fragment first: '#' takes precedence over '?'
     let without_fragment = match rest_after_scheme.split_once('#') {
         Some((before, _)) => before,
         None => rest_after_scheme,
@@ -91,7 +124,6 @@ pub fn canonicalize_url(raw_url: &str) -> String {
 
     let scheme = raw_scheme.to_ascii_lowercase();
 
-    // Parse userinfo@host:port identically to Python urlsplit
     let (userinfo, hostport) = match netloc_raw.rsplit_once('@') {
         Some((ui, hp)) => (Some(ui), hp),
         None => (None, netloc_raw),
@@ -114,7 +146,7 @@ pub fn canonicalize_url(raw_url: &str) -> String {
 
     let mut netloc = String::new();
     if let Some(ui) = userinfo {
-        // Match Python: only keep userinfo if username is non-empty
+        // Only keep userinfo if the username is non-empty
         let (user, pass) = match ui.split_once(':') {
             Some((u, p)) => (u, Some(p)),
             None => (ui, None),
@@ -170,10 +202,7 @@ fn parse_hostport(hostport: &str) -> Option<(String, Option<u16>)> {
                 Some(port_str.parse::<u16>().ok()?)
             }
         };
-        // Python urlsplit's `parsed.hostname` strips brackets on IPv6,
-        // wait: `f"{userinfo}{hostname}"` in Python would emit bare ipv6,
-        // but for standard IPv6 URLs keeping brackets if host contains ':' is safer,
-        // wait: let's match Python `parsed.hostname` (which strips brackets for host).
+        // Brackets are dropped: the result is an identity key, never an openable URL.
         return Some((host, port));
     }
 
@@ -193,22 +222,20 @@ fn parse_hostport(hostport: &str) -> Option<(String, Option<u16>)> {
 fn filter_and_encode_query(raw_query: &str) -> String {
     let mut ser = url::form_urlencoded::Serializer::new(String::new());
     for (k, v) in url::form_urlencoded::parse(raw_query.as_bytes()) {
-        if !TRACKING_KEYS.contains(&k.to_ascii_lowercase().as_str()) {
+        if !is_tracking_key(&k) {
             ser.append_pair(&k, &v);
         }
     }
     ser.finish()
 }
 
-/// Format a `Timestamp` in UTC with zero subseconds as `YYYY-MM-DDTHH:MM:SS+00:00`,
-/// matching Python `aware.astimezone(timezone.utc).replace(microsecond=0).isoformat()`.
+/// Format a `Timestamp` in UTC with zero subseconds as `YYYY-MM-DDTHH:MM:SS+00:00`.
 pub fn format_utc_iso_no_us(ts: Timestamp) -> String {
     let z = ts.to_zoned(TimeZone::UTC);
     z.strftime("%Y-%m-%dT%H:%M:%S+00:00").to_string()
 }
 
-/// Format a `Timestamp` in UTC identically to Python `datetime.isoformat()`
-/// (with `.ffffff` when subseconds are non-zero, omitted when zero).
+/// Format a `Timestamp` in UTC as ISO-8601 (with `.ffffff` when subseconds are non-zero, omitted when zero).
 pub fn format_utc_iso(ts: Timestamp) -> String {
     let z = ts.to_zoned(TimeZone::UTC);
     let us = ts.subsec_nanosecond().div_euclid(1_000);

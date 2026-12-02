@@ -3,9 +3,12 @@
 use std::collections::{HashMap, HashSet};
 
 use jiff::{SignedDuration, Timestamp};
+use url::{ParseError, Url};
 
 use crate::constants::FeedDefaults;
-use crate::item_identity::{canonicalize_url, fallback_identity_key, make_feed_id, make_item_id};
+use crate::item_identity::{
+    canonicalize_url, fallback_identity_key, make_feed_id, make_item_id, strip_tracking_params,
+};
 
 /// Single feed article with stable GUID/URL/fallback identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,13 +36,12 @@ impl FeedItem {
     ) -> Self {
         let source_id = source_id.into();
         let title = title.into();
-        let canonical_link = canonicalize_url(link);
-        let id = make_item_id(&source_id, &title, &canonical_link, published, guid);
+        let id = make_item_id(&source_id, &title, link, published, guid);
         Self {
             id,
             source_id,
             title,
-            link: canonical_link,
+            link: strip_tracking_params(link),
             summary: summary.into(),
             published,
             author: author.into(),
@@ -101,6 +103,32 @@ impl FeedSource {
     where
         I: IntoIterator<Item = FeedItem>,
     {
+        let new_items: Vec<FeedItem> = new_items.into_iter().collect();
+        let mut link_uses: HashMap<String, (usize, usize)> = HashMap::new();
+        // Earlier releases stored relative links as they were.
+        let feed_url = if self.resolved_feed_url.is_empty() {
+            &self.url
+        } else {
+            &self.resolved_feed_url
+        };
+        let base = Url::parse(feed_url).ok();
+        let absolute = |link: &str| match &base {
+            Some(base) if Url::parse(link) == Err(ParseError::RelativeUrlWithoutBase) => base
+                .join(link)
+                .map_or_else(|_| link.to_string(), |url| url.to_string()),
+            _ => link.to_string(),
+        };
+        let old_key = |item: &FeedItem| match item.link.as_str() {
+            "" => String::new(),
+            link => canonicalize_url(&absolute(link)),
+        };
+        for item in &self.items {
+            link_uses.entry(old_key(item)).or_default().0 += 1;
+        }
+        for item in &new_items {
+            link_uses.entry(canonicalize_url(&item.link)).or_default().1 += 1;
+        }
+
         let mut previous_by_id: HashMap<&str, &FeedItem> = HashMap::new();
         let mut previous_by_guid: HashMap<&str, &FeedItem> = HashMap::new();
         let mut previous_by_link: HashMap<String, &FeedItem> = HashMap::new();
@@ -111,7 +139,7 @@ impl FeedSource {
             if !item.guid.is_empty() {
                 previous_by_guid.insert(item.guid.as_str(), item);
             }
-            let canon = canonicalize_url(&item.link);
+            let canon = old_key(item);
             if !canon.is_empty() {
                 previous_by_link.insert(canon, item);
             } else if item.guid.is_empty() {
@@ -141,11 +169,22 @@ impl FeedSource {
                     }
                 })
                 .or_else(|| {
-                    if !canonical_link.is_empty() {
-                        previous_by_link.get(&canonical_link).copied()
-                    } else {
-                        None
-                    }
+                    // Different GUIDs on a shared link (changelogs, status pages) are
+                    // different articles. The same article gained, lost or changed its
+                    // GUID only if nothing else tells the two apart.
+                    // Earlier releases dropped fragments and spaced titles differently.
+                    let unshared = link_uses.get(&canonical_link) == Some(&(1, 1));
+                    let letters = |text: &str| text.split_whitespace().collect::<String>();
+                    previous_by_link
+                        .get(&canonical_link)
+                        .copied()
+                        .filter(|old| {
+                            item.guid.is_empty()
+                                || old.guid.is_empty()
+                                || (unshared
+                                    && (!old.link.contains('#') || old.link == item.link)
+                                    && letters(&old.title) == letters(&item.title))
+                        })
                 })
                 .or_else(|| {
                     if item.guid.is_empty() && canonical_link.is_empty() {

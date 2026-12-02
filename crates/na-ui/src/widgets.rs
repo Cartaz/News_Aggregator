@@ -1,4 +1,4 @@
-//! Pixel-faithful Dark Neumorphism widgets matching `ui/qml/*.qml`.
+//! Dark Neumorphism widgets shared by the application views.
 
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{Space, button, column, container, mouse_area, opaque, row, text, text_input};
@@ -39,7 +39,7 @@ pub fn scaled_px(base: f32, font_scale: f32) -> f32 {
     (base * font_scale).round().max(8.0)
 }
 
-/// Neumorphic button matching `NeuButton.qml`.
+/// Neumorphic button.
 #[allow(clippy::too_many_arguments)]
 pub fn neu_btn<'a, Message: Clone + 'a>(
     label: impl Into<String>,
@@ -106,7 +106,7 @@ pub fn neu_btn<'a, Message: Clone + 'a>(
         .into()
 }
 
-/// Neumorphic icon button matching `NeuButton.qml` with a crisp cached vector glyph.
+/// Neumorphic icon button with a crisp cached vector glyph.
 pub fn neu_icon_btn<'a, Message: Clone + 'a>(
     icon: Element<'a, Message>,
     width: Length,
@@ -153,7 +153,7 @@ pub fn neu_icon_btn<'a, Message: Clone + 'a>(
         .into()
 }
 
-/// Neumorphic sliding pill toggle matching `NeuToggle.qml` (`46×26`).
+/// Neumorphic sliding pill toggle (`46×26`).
 pub fn neu_toggle<'a, Message: Clone + 'a>(
     checked: bool,
     on_toggle: Message,
@@ -223,7 +223,7 @@ pub fn neu_toggle<'a, Message: Clone + 'a>(
         .into()
 }
 
-/// Neumorphic text field matching `NeuTextField.qml` (`height: 42`).
+/// Neumorphic text field (`height: 42`).
 pub fn neu_text_field<'a, Message: Clone + 'a>(
     placeholder: &str,
     value: &str,
@@ -271,7 +271,7 @@ pub fn divider_line<'a, Message: 'a>() -> Element<'a, Message> {
         .into()
 }
 
-/// Modal backdrop + centered dark neumorphic dialog matching `ModalSurface.qml`.
+/// Modal backdrop + centered dark neumorphic dialog.
 pub fn modal_surface<'a, Message: Clone + 'a>(
     eyebrow: &str,
     title: &str,
@@ -336,7 +336,7 @@ pub fn modal_surface<'a, Message: Clone + 'a>(
     .into()
 }
 
-/// Bottom-right toast notification matching `Toast.qml`.
+/// Bottom-right toast notification.
 pub fn toast_overlay<'a, Message: 'a>(
     title: &str,
     message: &str,
@@ -399,15 +399,57 @@ pub fn toast_overlay<'a, Message: 'a>(
         .into()
 }
 
-/// Approximate right-elision (`…`) matching QML `Text.ElideRight`.
+/// Approximate right-elision (`…`).
 pub fn elide_right(s: &str, max_width_px: f32, avg_char_px: f32) -> String {
-    let max_chars = (max_width_px / avg_char_px.max(4.0)).floor().max(4.0) as usize;
-    let count = s.chars().count();
-    if count <= max_chars {
-        s.to_string()
-    } else {
-        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
-        out.push('…');
-        out
+    let avg = avg_char_px.max(4.0);
+    let max_width = max_width_px.max(avg * 4.0);
+    let width_of = |c: char| avg * char_width_ratio(c);
+    if s.chars().map(width_of).sum::<f32>() <= max_width {
+        return s.to_string();
+    }
+    let mut used = width_of('…');
+    let mut out: String = s
+        .chars()
+        .take_while(|&c| {
+            used += width_of(c);
+            used <= max_width
+        })
+        .collect();
+    out.push('…');
+    out
+}
+
+/// Width of a glyph relative to the average one, deliberately a little generous
+/// so that text never spills out of its row.
+fn char_width_ratio(c: char) -> f32 {
+    match c {
+        ' ' | '\'' | '’' | '.' | ',' | ':' | ';' | '!' | '|' | 'i' | 'j' | 'l' | 'I' | 'f'
+        | 't' | 'r' | '(' | ')' | '[' | ']' | '-' | '/' => 0.6,
+        'm' | 'w' | 'M' | 'W' | '@' | '%' | '—' | '…' => 1.4,
+        c if c.is_uppercase() => 1.15,
+        // CJK, kana, hangul, fullwidth forms and emoji are about two columns wide.
+        '\u{1100}'..='\u{11FF}'
+        | '\u{2E80}'..='\u{D7FF}'
+        | '\u{F900}'..='\u{FAFF}'
+        | '\u{FF00}'..='\u{FFEF}'
+        | '\u{1F000}'..='\u{3FFFF}' => 1.8,
+        _ => 0.95,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::elide_right;
+
+    #[test]
+    fn elision_depends_on_glyph_widths() {
+        // Narrow letters fit where an equal count of wide ones does not.
+        assert_eq!(
+            elide_right("Tutti gli articoli", 130.0, 9.0),
+            "Tutti gli articoli"
+        );
+        assert!(elide_right("WWWWWWWWWWWWWWWWWW", 130.0, 9.0).ends_with('…'));
+        let wide = elide_right("日本語のとても長い見出しです", 130.0, 9.0);
+        assert!(wide.chars().count() <= 8, "{wide}");
     }
 }

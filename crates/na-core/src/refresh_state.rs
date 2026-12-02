@@ -10,27 +10,6 @@ pub enum RefreshScope {
     Feed,
 }
 
-impl RefreshScope {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Idle => "",
-            Self::All => "all",
-            Self::Feed => "feed",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RefreshStateSnapshot {
-    pub active: bool,
-    pub scope: RefreshScope,
-    pub source_id: String,
-    pub current: usize,
-    pub total: usize,
-    pub feeds: Vec<String>,
-    pub operation_id: u64,
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct RefreshState {
     pub active: bool,
@@ -39,13 +18,11 @@ pub struct RefreshState {
     pub current: usize,
     pub total: usize,
     pub active_feed_ids: BTreeSet<String>,
-    pub operation_id: u64,
 }
 
 impl RefreshState {
     pub fn begin(&mut self, scope: RefreshScope, total: usize, source_id: impl Into<String>) {
         let source_id = source_id.into();
-        self.operation_id += 1;
         self.active = true;
         self.scope = scope;
         self.current = 0;
@@ -85,17 +62,5 @@ impl RefreshState {
         self.scope = RefreshScope::Idle;
         self.source_id.clear();
         self.active_feed_ids.clear();
-    }
-
-    pub fn snapshot(&self) -> RefreshStateSnapshot {
-        RefreshStateSnapshot {
-            active: self.active,
-            scope: self.scope,
-            source_id: self.source_id.clone(),
-            current: self.current,
-            total: self.total,
-            feeds: self.active_feed_ids.iter().cloned().collect(),
-            operation_id: self.operation_id,
-        }
     }
 }

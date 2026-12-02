@@ -7,6 +7,7 @@
 
 pub mod constants;
 pub mod error;
+pub mod feed_date;
 pub mod feed_discovery;
 pub mod feed_link_extractor;
 pub mod feed_parser;

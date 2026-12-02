@@ -1,6 +1,5 @@
-//! Asynchronous background favicon discovery and disk cache matching
-//! `core/site_icon_service.py` (SHA-256[..24] keys, magic-byte sniffing, 6h `.miss` TTL,
-//! max 2 concurrent workers).
+//! Asynchronous background favicon discovery and disk cache (SHA-256[..24] keys,
+//! raster formats only, 6h `.miss` TTL, max 2 concurrent workers).
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -20,8 +19,9 @@ use tracing::debug;
 use url::Url;
 
 use crate::http::HttpClient;
+use crate::icon_image::is_decodable;
 
-const VALID_ICON_EXTS: &[&str] = &["svg", "png", "ico", "gif", "jpg", "webp"];
+const VALID_ICON_EXTS: &[&str] = &["png", "ico", "gif", "jpg"];
 
 pub struct SiteIconService {
     cache_dir: PathBuf,
@@ -73,6 +73,8 @@ impl SiteIconService {
                 }
                 if let Some(ext) = path.extension().and_then(|e| e.to_str())
                     && VALID_ICON_EXTS.contains(&ext)
+                    // Earlier releases also stored files that are not images.
+                    && fs::read(&path).is_ok_and(|bytes| is_decodable(&bytes))
                 {
                     found = Some(path);
                     break;
@@ -212,7 +214,7 @@ impl SiteIconService {
                 .http
                 .fetch_resource(
                     &candidate,
-                    "image/avif,image/webp,image/svg+xml,image/*,*/*;q=0.2",
+                    "image/png,image/x-icon,image/gif,image/jpeg;q=0.9,*/*;q=0.1",
                     self.timeout_secs,
                     FeedDefaults::ICON_MAX_BYTES,
                     self.cancel.clone(),
@@ -223,19 +225,16 @@ impl SiteIconService {
                 continue;
             };
 
-            if icon.content.is_empty() {
+            let Some(ext) = icon_extension(&icon.content) else {
+                continue;
+            };
+            // Cache only what the UI can show, so a bad icon cannot hide a good one.
+            if !is_decodable(&icon.content) {
+                debug!("Favicon non decodificabile: {candidate}");
                 continue;
             }
-            let effective_url = if icon.final_url.is_empty() {
-                candidate.as_str()
-            } else {
-                icon.final_url.as_str()
-            };
-            let Some(ext) = icon_extension(&icon.content, effective_url, &icon.content_type) else {
-                continue;
-            };
 
-            let target = self.cache_dir.join(format!("{key}{ext}"));
+            let target = self.cache_dir.join(format!("{key}.{ext}"));
             if atomic_write_bytes(&target, &icon.content, 0o644).is_ok() {
                 let _ = fs::remove_file(self.miss_path(key));
                 if let Ok(mut guard) = self.known_paths.lock() {

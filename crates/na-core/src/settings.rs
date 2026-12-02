@@ -1,7 +1,7 @@
-//! Persisted user settings schema and strict validation matching `config/settings.py`.
+//! Persisted user settings schema and strict validation.
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::constants::{FeedDefaults, UIConstraints};
 use crate::error::ConfigError;
@@ -100,55 +100,19 @@ impl Settings {
             ));
         };
 
-        const KNOWN: &[&str] = &[
-            "refresh_interval_minutes",
-            "max_items_per_feed",
-            "mark_read_on_select",
-            "show_unread_only",
-            "font_scale_factor",
-            "window_width",
-            "window_height",
-            "source_split_width",
-            "notify_new_items",
-            "close_to_tray",
-        ];
-
-        let mut unknown: Vec<String> = map
-            .keys()
-            .filter(|k| !KNOWN.contains(&k.as_str()))
-            .cloned()
-            .collect();
-        unknown.sort();
-
         let mut candidate = Self::default();
-        candidate.apply_json_map(map, true)?;
-        Ok((candidate, unknown))
-    }
-
-    /// Apply a partial JSON object of updates onto a cloned candidate and validate.
-    /// When `ignore_unknown` is false, unknown keys fail with `ConfigError::InvalidKey`.
-    pub fn with_json_changes(&self, changes: &Map<String, Value>) -> Result<Self, ConfigError> {
-        let mut candidate = self.clone();
-        candidate.apply_json_map(changes, false)?;
-        Ok(candidate)
-    }
-
-    fn apply_json_map(
-        &mut self,
-        map: &Map<String, Value>,
-        ignore_unknown: bool,
-    ) -> Result<(), ConfigError> {
+        let mut unknown: Vec<String> = Vec::new();
         for (key, val) in map {
             match key.as_str() {
                 "refresh_interval_minutes" => {
-                    self.refresh_interval_minutes = parse_strict_i64(key, val)?;
+                    candidate.refresh_interval_minutes = parse_strict_i64(key, val)?;
                 }
                 "max_items_per_feed" => {
-                    self.max_items_per_feed = parse_strict_i64(key, val)?;
+                    candidate.max_items_per_feed = parse_strict_i64(key, val)?;
                 }
                 "window_width" => {
                     let v = parse_strict_i64(key, val)?;
-                    self.window_width = i32::try_from(v).map_err(|_| {
+                    candidate.window_width = i32::try_from(v).map_err(|_| {
                         ConfigError::Validation(
                             "window_width fuori dai limiti della finestra".to_string(),
                         )
@@ -156,7 +120,7 @@ impl Settings {
                 }
                 "window_height" => {
                     let v = parse_strict_i64(key, val)?;
-                    self.window_height = i32::try_from(v).map_err(|_| {
+                    candidate.window_height = i32::try_from(v).map_err(|_| {
                         ConfigError::Validation(
                             "window_height fuori dai limiti della finestra".to_string(),
                         )
@@ -164,35 +128,33 @@ impl Settings {
                 }
                 "source_split_width" => {
                     let v = parse_strict_i64(key, val)?;
-                    self.source_split_width = i32::try_from(v).map_err(|_| {
+                    candidate.source_split_width = i32::try_from(v).map_err(|_| {
                         ConfigError::Validation(
                             "source_split_width fuori dai limiti della sidebar".to_string(),
                         )
                     })?;
                 }
                 "mark_read_on_select" => {
-                    self.mark_read_on_select = parse_strict_bool(key, val)?;
+                    candidate.mark_read_on_select = parse_strict_bool(key, val)?;
                 }
                 "show_unread_only" => {
-                    self.show_unread_only = parse_strict_bool(key, val)?;
+                    candidate.show_unread_only = parse_strict_bool(key, val)?;
                 }
                 "notify_new_items" => {
-                    self.notify_new_items = parse_strict_bool(key, val)?;
+                    candidate.notify_new_items = parse_strict_bool(key, val)?;
                 }
                 "close_to_tray" => {
-                    self.close_to_tray = parse_strict_bool(key, val)?;
+                    candidate.close_to_tray = parse_strict_bool(key, val)?;
                 }
                 "font_scale_factor" => {
-                    self.font_scale_factor = parse_strict_f64(key, val)?;
+                    candidate.font_scale_factor = parse_strict_f64(key, val)?;
                 }
-                other => {
-                    if !ignore_unknown {
-                        return Err(ConfigError::InvalidKey(other.to_string()));
-                    }
-                }
+                _ => unknown.push(key.clone()),
             }
         }
-        self.validate()
+        unknown.sort();
+        candidate.validate()?;
+        Ok((candidate, unknown))
     }
 }
 

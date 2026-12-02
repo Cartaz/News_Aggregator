@@ -1,0 +1,35 @@
+{"sources": [
+  {
+    "url": "https://news.example.com",
+    "title": "Notizie di esempio",
+    "enabled": true,
+    "last_updated": "2026-11-28T22:57:05.837902+00:00",
+    "last_error": "",
+    "category": "Tech",
+    "resolved_feed_url": "https://news.example.com/atom.xml",
+    "http_etag": "\"abc\"",
+    "http_last_modified": "Sat, 28 Nov 2026 22:00:00 GMT",
+    "items": [
+      {
+        "id": "0123456789abcdef", "source_id": "vecchio-id",
+        "title": "Articolo letto", "link": "https://news.example.com/1",
+        "summary": "Sommario", "published": "2026-11-28T20:00:00+00:00",
+        "author": "Redazione", "guid": "urn:1", "read": true
+      },
+      {
+        "id": "fedcba9876543210", "source_id": "vecchio-id",
+        "title": "Articolo senza guid e senza fuso", "link": "https://news.example.com/2",
+        "summary": "", "published": "2026-11-28T21:00:00", "author": "", "read": false
+      }
+    ]
+  },
+  {
+    "url": "https://blog.example.org/feed.xml",
+    "title": "Blog in pausa",
+    "enabled": false,
+    "last_updated": null,
+    "last_error": "",
+    "category": "",
+    "items": []
+  }
+]}

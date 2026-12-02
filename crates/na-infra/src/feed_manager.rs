@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -20,28 +21,10 @@ use tracing::{debug, error, info, warn};
 
 use crate::feed_fetcher::{FeedFetchResult, fetch_and_parse_resolved};
 use crate::http::HttpClient;
+use crate::paths::back_up_damaged_file;
 
 #[derive(Debug, Clone)]
 pub enum FeedEvent {
-    FeedAdded {
-        source_id: String,
-        url: String,
-        title: String,
-    },
-    FeedRemoved {
-        source_id: String,
-        url: String,
-    },
-    FeedUpdated {
-        source_id: String,
-        title: String,
-        category: String,
-    },
-    ItemReadChanged {
-        source_id: String,
-        item_id: String,
-        read: bool,
-    },
     FeedRefreshStarted {
         source_id: String,
         url: String,
@@ -78,7 +61,7 @@ pub struct RefreshAllReport {
 }
 
 struct CatalogState {
-    /// Preserve insertion order identically to Python `dict[str, FeedSource]`.
+    /// Insertion order of `sources`.
     order: Vec<String>,
     sources: HashMap<String, FeedSource>,
     source_epochs: HashMap<String, u64>,
@@ -133,6 +116,9 @@ pub struct FeedManager {
     flush_delay: Duration,
     flush_cancel: CancellationToken,
     events: broadcast::Sender<FeedEvent>,
+    /// Set when the file on disk could not be read or copied: never overwrite it.
+    read_only: bool,
+    load_problem: Option<String>,
 }
 
 impl FeedManager {
@@ -146,7 +132,7 @@ impl FeedManager {
         flush_delay: Duration,
     ) -> Arc<Self> {
         let (events, _) = broadcast::channel(256);
-        let mgr = Arc::new(Self {
+        let mut mgr = Self {
             path,
             http,
             state: Mutex::new(CatalogState::new()),
@@ -154,9 +140,11 @@ impl FeedManager {
             flush_delay,
             flush_cancel: CancellationToken::new(),
             events,
-        });
-        mgr.load();
-        mgr
+            read_only: false,
+            load_problem: None,
+        };
+        mgr.load_problem = mgr.load();
+        Arc::new(mgr)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<FeedEvent> {
@@ -183,29 +171,51 @@ impl FeedManager {
         st.dirty_generation != st.persisted_generation
     }
 
-    pub fn load(&self) {
-        if !self.path.exists() {
-            info!(
-                "File feed non trovato, raccolta vuota: {}",
-                self.path.display()
-            );
-            return;
-        }
-        let text = match fs::read_to_string(&self.path) {
-            Ok(t) => t,
+    /// Load the catalog; a damaged file is copied aside before it can be overwritten.
+    /// Returns the problem to report to the user, if any.
+    fn load(&mut self) -> Option<String> {
+        let bytes = match fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                info!(
+                    "File feed non trovato, raccolta vuota: {}",
+                    self.path.display()
+                );
+                return None;
+            }
             Err(err) => {
-                warn!("File feed corrotto o non leggibile, raccolta invariata: {err}");
-                return;
+                warn!("File feed non leggibile: {err}");
+                self.read_only = true;
+                return Some(format!(
+                    "{} non è leggibile ({err}): le modifiche non verranno salvate.",
+                    self.path.display()
+                ));
             }
         };
-        let (sources, warnings) = deserialize_catalog_str(&text);
-        for w in warnings {
+        let (sources, warnings) = match std::str::from_utf8(&bytes) {
+            Ok(text) => deserialize_catalog_str(text),
+            Err(err) => (Vec::new(), vec![format!("File feed non UTF-8: {err}")]),
+        };
+        for w in &warnings {
             warn!("{w}");
         }
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.order.clear();
-        st.sources.clear();
-        st.source_epochs.clear();
+        let problem = (!warnings.is_empty()).then(|| match back_up_damaged_file(&self.path) {
+            Ok(backup) => {
+                warn!("Copia del file feed conservata in {}", backup.display());
+                format!(
+                    "Copia: {}",
+                    backup.file_name().unwrap_or_default().to_string_lossy()
+                )
+            }
+            Err(err) => {
+                error!("Copia del file feed danneggiato non riuscita: {err}");
+                self.read_only = true;
+                "File feed danneggiato e copia non riuscita: le modifiche non verranno salvate."
+                    .to_string()
+            }
+        });
+
+        let st = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
         for src in sources {
             let id = src.id();
             if !st.sources.contains_key(&id) {
@@ -215,9 +225,20 @@ impl FeedManager {
             st.sources.insert(id.clone(), src);
             st.source_epochs.insert(id, epoch);
         }
+        problem
+    }
+
+    /// Problem found while loading the catalog, to be shown once to the user.
+    pub fn load_problem(&self) -> Option<&str> {
+        self.load_problem.as_deref()
     }
 
     fn persist_catalog(&self, catalog: &[FeedSource]) -> Result<(), FeedError> {
+        if self.read_only {
+            return Err(FeedError::Generic(
+                "Il file dei feed non è leggibile e non viene sovrascritto".to_string(),
+            ));
+        }
         let json = serialize_catalog(catalog.iter())
             .map_err(|e| FeedError::Generic(format!("Impossibile serializzare i feed: {e}")))?;
         atomic_write_text(&self.path, &json)
@@ -232,19 +253,6 @@ impl FeedManager {
             if st.dirty_generation == st.persisted_generation {
                 return Ok(());
             }
-            (st.dirty_generation, st.ordered_snapshot())
-        };
-        self.persist_catalog(&catalog)?;
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.persisted_generation = st.persisted_generation.max(generation);
-        Ok(())
-    }
-
-    /// Force-persist the entire catalog now.
-    pub fn save(&self) -> Result<(), FeedError> {
-        let _w = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let (generation, catalog) = {
-            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             (st.dirty_generation, st.ordered_snapshot())
         };
         self.persist_catalog(&catalog)?;
@@ -341,11 +349,6 @@ impl FeedManager {
             st.source_epochs.insert(source_id.clone(), epoch);
         }
 
-        self.emit(FeedEvent::FeedAdded {
-            source_id: source_id.clone(),
-            url: source.url.clone(),
-            title: source.title.clone(),
-        });
         info!("Feed aggiunto: {normalized}");
         Ok(source)
     }
@@ -378,20 +381,17 @@ impl FeedManager {
             st.order.retain(|id| id != source_id);
         }
 
-        self.emit(FeedEvent::FeedRemoved {
-            source_id: source_id.to_string(),
-            url: removed_url.clone(),
-        });
         info!("Feed rimosso: {removed_url}");
         Ok(())
     }
 
-    /// Transactional metadata update (title + category): persists before committing.
+    /// Transactional metadata update: persists before committing.
     pub fn update_feed(
         &self,
         source_id: &str,
         title: &str,
         category: &str,
+        enabled: bool,
     ) -> Result<FeedSource, FeedError> {
         let cleaned_title = title.trim();
         let cleaned_category = category.trim();
@@ -414,6 +414,7 @@ impl FeedManager {
             if src.id() == source_id {
                 src.title = cleaned_title.to_string();
                 src.category = cleaned_category.to_string();
+                src.enabled = enabled;
             }
         }
         self.persist_catalog(&candidate)?;
@@ -428,14 +429,10 @@ impl FeedManager {
                 .ok_or_else(|| FeedError::NotFound(source_id.to_string()))?;
             current.title = cleaned_title.to_string();
             current.category = cleaned_category.to_string();
+            current.enabled = enabled;
             current.clone()
         };
 
-        self.emit(FeedEvent::FeedUpdated {
-            source_id: source_id.to_string(),
-            title: cleaned_title.to_string(),
-            category: cleaned_category.to_string(),
-        });
         Ok(snapshot)
     }
 
@@ -455,11 +452,6 @@ impl FeedManager {
             st.dirty_generation += 1;
         }
         self.schedule_flush();
-        self.emit(FeedEvent::ItemReadChanged {
-            source_id: source_id.to_string(),
-            item_id: item_id.to_string(),
-            read: true,
-        });
         Ok(())
     }
 

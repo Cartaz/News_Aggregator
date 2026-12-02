@@ -1,5 +1,5 @@
-//! JSON serialization/deserialization for `feeds.json`, 100% backward-compatible
-//! with Python `core/feed_serializer.py`.
+//! JSON serialization/deserialization for `feeds.json`, compatible with files
+//! written by every earlier release.
 
 use jiff::Timestamp;
 use jiff::civil::DateTime as CivilDateTime;
@@ -67,7 +67,10 @@ pub fn deserialize_catalog_value(raw: &Value) -> (Vec<FeedSource>, Vec<String>) 
         );
     };
     let Some(raw_sources) = obj.get("sources") else {
-        return (Vec::new(), Vec::new());
+        return (
+            Vec::new(),
+            vec!["File feed con struttura non valida: sources mancante".to_string()],
+        );
     };
     let Some(list) = raw_sources.as_array() else {
         return (

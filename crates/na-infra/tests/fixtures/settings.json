@@ -1,0 +1,13 @@
+{
+  "refresh_interval_minutes": 30,
+  "max_items_per_feed": 80,
+  "mark_read_on_select": false,
+  "show_unread_only": true,
+  "font_scale_factor": 1.1,
+  "window_width": 1600,
+  "window_height": 900,
+  "source_split_width": 300,
+  "notify_new_items": true,
+  "close_to_tray": false,
+  "font_family": "Inter"
+}
