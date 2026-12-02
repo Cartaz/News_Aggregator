@@ -8,6 +8,7 @@ mod app;
 mod icons;
 mod widgets;
 
+use std::process::ExitCode;
 use std::time::Instant;
 
 use app::{AppFlags, NewsApp};
@@ -15,6 +16,8 @@ use jiff::Timestamp;
 use na_core::feed_parser::parse_feed_bytes;
 use na_core::feed_serializer::{deserialize_catalog_str, serialize_catalog};
 use na_core::models::FeedSource;
+use na_infra::paths::AppPaths;
+use na_infra::single_instance::{self, InstanceClaim};
 use suite_ui::ThemeTokens;
 
 fn run_core_benchmark() {
@@ -57,7 +60,7 @@ fn run_core_benchmark() {
     );
 }
 
-fn main() -> iced::Result {
+fn main() -> ExitCode {
     // Bound worker thread pools BEFORE iced/tokio/rayon initialize.
     // SAFETY: invoked at the very beginning of `main()` before spawning any threads.
     unsafe {
@@ -75,7 +78,7 @@ fn main() -> iced::Result {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--bench-core") {
         run_core_benchmark();
-        return Ok(());
+        return ExitCode::SUCCESS;
     }
 
     let flags = AppFlags {
@@ -84,7 +87,29 @@ fn main() -> iced::Result {
         start_hidden: args.iter().any(|a| a == "--start-hidden"),
     };
 
-    iced::daemon(NewsApp::title, NewsApp::update, NewsApp::view)
+    let paths = AppPaths::from_xdg();
+    if let Err(err) = paths.ensure_user_dirs() {
+        eprintln!("Impossibile preparare le cartelle dell'applicazione: {err}");
+    }
+    let instance = match single_instance::claim(&paths.data_dir) {
+        Ok(InstanceClaim::Primary(guard)) => guard,
+        Ok(InstanceClaim::AlreadyRunning) => {
+            eprintln!("News Aggregator è già in esecuzione.");
+            if !flags.start_hidden
+                && let Err(err) = single_instance::request_show(&paths.data_dir)
+            {
+                eprintln!("Impossibile mostrare la finestra già aperta: {err}");
+            }
+            return ExitCode::SUCCESS;
+        }
+        Err(err) => {
+            eprintln!("Impossibile bloccare {}: {err}", paths.data_dir.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    na_infra::diagnostics::init_logging(paths.log_file.clone());
+
+    let outcome = iced::daemon(NewsApp::title, NewsApp::update, NewsApp::view)
         .subscription(NewsApp::subscription)
         .theme(NewsApp::theme)
         .default_font(iced::Font::with_name(ThemeTokens::FONT_NAME))
@@ -93,5 +118,12 @@ fn main() -> iced::Result {
             default_font: iced::Font::with_name(ThemeTokens::FONT_NAME),
             ..Default::default()
         })
-        .run_with(move || NewsApp::new(flags))
+        .run_with(move || NewsApp::new(flags, paths, instance));
+    match outcome {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("Interfaccia non avviata: {err}");
+            ExitCode::FAILURE
+        }
+    }
 }

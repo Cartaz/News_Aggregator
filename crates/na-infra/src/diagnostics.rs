@@ -146,6 +146,12 @@ pub fn init_logging(log_file: PathBuf) {
     let level = std::env::var("NEWS_AGGREGATOR_LOG_LEVEL")
         .unwrap_or_else(|_| "INFO".to_string())
         .to_ascii_lowercase();
+    // Accept the level names used by earlier releases.
+    let level = match level.as_str() {
+        "warning" => "warn",
+        "critical" => "error",
+        other => other,
+    };
     let filter = EnvFilter::try_new(format!(
         "{level},reqwest=warn,hyper=warn,zbus=warn,iced=warn,wgpu=warn,naga=warn"
     ))

@@ -1,4 +1,4 @@
-//! Domain error hierarchy mirroring Python `config/exceptions.py` and `core/exceptions.py`.
+//! Domain error hierarchy.
 
 use thiserror::Error;
 
@@ -8,8 +8,6 @@ pub enum ConfigError {
     Validation(String),
     #[error("{0}")]
     Storage(String),
-    #[error("Chiave impostazione non valida: {0}")]
-    InvalidKey(String),
 }
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -26,6 +24,9 @@ pub enum FeedError {
         cause: String,
         status_code: Option<u16>,
     },
+
+    #[error("Risposta oltre il limite di {max_bytes} byte per {url}")]
+    TooLarge { url: String, max_bytes: usize },
 
     #[error("Feed non trovato: {0}")]
     NotFound(String),
@@ -63,6 +64,17 @@ impl FeedError {
             Self::Fetch { status_code, .. } => {
                 status_code.is_none() || matches!(status_code, Some(429) | Some(500..=599))
             }
+            Self::TooLarge { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// True when the next discovery candidate would likely fail the same way
+    /// (host unreachable, rate limited), so probing must stop.
+    pub fn stops_discovery(&self) -> bool {
+        match self {
+            Self::Cancelled => true,
+            Self::Fetch { status_code, .. } => matches!(status_code, None | Some(429)),
             _ => false,
         }
     }

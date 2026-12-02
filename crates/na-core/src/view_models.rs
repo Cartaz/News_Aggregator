@@ -126,7 +126,7 @@ pub fn previous_article_to_mark_read<'a>(
     Some((prev.source_id.as_str(), prev.id.as_str()))
 }
 
-/// Responsive viewport text scale matching `Main.qml:28`.
+/// Responsive viewport text scale.
 pub fn viewport_text_scale(window_width: f32) -> f32 {
     (1.0 + (window_width - 1280.0) / 4000.0).clamp(0.94, 1.16)
 }

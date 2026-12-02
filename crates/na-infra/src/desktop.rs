@@ -184,7 +184,7 @@ impl Drop for TrayService {
 
 /// Rasterize `news-aggregator.svg` onto a 64x64 ARGB32 network-byte-order `ksni::Icon`,
 /// compositing the dynamic unread counter (`0..99+`) in `#FF6600` with `#141414` outline
-/// on the right-hand region matching `ui/tray.py`.
+/// on the right-hand region.
 pub fn render_tray_icon_argb32(svg_bytes: &[u8], unread_count: usize) -> ksni::Icon {
     let mut canvas = Pixmap::new(64, 64).expect("64x64 pixmap allocation");
 
@@ -235,7 +235,8 @@ pub fn render_tray_icon_argb32(svg_bytes: &[u8], unread_count: usize) -> ksni::I
     }
 }
 
-fn rasterize_svg(svg_bytes: &[u8], width: u32, height: u32) -> Option<Pixmap> {
+/// Rasterize one of the bundled SVG icons, centered and scaled to fit.
+pub fn rasterize_svg(svg_bytes: &[u8], width: u32, height: u32) -> Option<Pixmap> {
     let opts = resvg::usvg::Options::default();
     let tree = resvg::usvg::Tree::from_data(svg_bytes, &opts).ok()?;
     let mut pm = Pixmap::new(width, height)?;
@@ -258,7 +259,7 @@ fn draw_badge_text(canvas: &mut Pixmap, text: &str) {
         return;
     };
 
-    // Dedicated right-hand rectangle matching `ui/tray.py`: QRect(31, 4, 33, 56)
+    // Dedicated right-hand rectangle for the counter
     let rect_x = 31.0f32;
     let rect_y = 4.0f32;
     let rect_w = 33.0f32;
@@ -414,12 +415,14 @@ pub async fn notify_new_items(notifier: &DesktopNotifier, count: usize, source_t
 /// Validate that `raw_url` is `http://` or `https://` and open it in the system browser.
 pub fn open_external_url(raw_url: &str) -> Result<(), String> {
     let valid = validate_external_url(raw_url)?;
-    Command::new("xdg-open")
+    let mut child = Command::new("xdg-open")
         .arg(&valid)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|_| "Impossibile aprire il browser".to_string())?;
+    // Reap the launcher so it does not stay behind as a zombie.
+    std::thread::spawn(move || child.wait());
     Ok(())
 }

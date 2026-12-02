@@ -23,6 +23,14 @@ pub struct FeedFetchResult {
     pub not_modified: bool,
 }
 
+fn final_url_or<'a>(response: &'a HttpFetchResult, requested: &'a str) -> &'a str {
+    if response.final_url.is_empty() {
+        requested
+    } else {
+        &response.final_url
+    }
+}
+
 fn result_from_http(
     response: HttpFetchResult,
     source_id: &str,
@@ -39,7 +47,9 @@ fn result_from_http(
             not_modified: true,
         });
     }
-    let (title, items) = parse_feed_bytes(&response.content, source_id, resolved_url, now)?;
+    // Relative links belong to the document actually served, after redirects.
+    let base = final_url_or(&response, resolved_url);
+    let (title, items) = parse_feed_bytes(&response.content, source_id, base, now)?;
     Ok(FeedFetchResult {
         title,
         items,
@@ -104,7 +114,7 @@ pub async fn fetch_and_parse_resolved(
         return result_from_http(response, source_id, url, now);
     }
 
-    let mut candidates = extract_feed_links(&response.content, url);
+    let mut candidates = extract_feed_links(&response.content, final_url_or(&response, url));
     if !is_feed_url(url) {
         for cand in candidate_feed_urls(url) {
             if !candidates.contains(&cand) {
@@ -157,8 +167,7 @@ async fn try_candidates(
                 info!("Auto-discovery: feed trovato a {candidate}");
                 return Ok(result);
             }
-            Err(FeedError::Cancelled) => return Err(FeedError::Cancelled),
-            Err(err) if err.is_transient() => return Err(err),
+            Err(err) if err.stops_discovery() => return Err(err),
             Err(err) => {
                 debug!("Candidato {candidate} non utilizzabile: {err}");
             }

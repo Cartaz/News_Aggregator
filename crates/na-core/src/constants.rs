@@ -6,8 +6,7 @@ pub struct AppMeta;
 impl AppMeta {
     pub const NAME: &'static str = "news-aggregator";
     pub const DISPLAY_NAME: &'static str = "News Aggregator";
-    pub const VERSION: &'static str = "2.0.0";
-    pub const LICENSE: &'static str = "GPL-3.0-or-later";
+    pub const VERSION: &'static str = env!("CARGO_PKG_VERSION");
 }
 
 /// Defaults and hard bounds for feed fetching, parsing, and caching.
@@ -28,7 +27,7 @@ impl FeedDefaults {
     pub const ICON_MISS_TTL_SECONDS: u64 = 6 * 60 * 60;
     pub const MAX_FEED_CANDIDATES: usize = 5;
     pub const MAX_ICON_CANDIDATES: usize = 4;
-    /// Matches Python `int(threading.TIMEOUT_MAX // 60)` on 64-bit Linux.
+    /// Upper bound accepted by earlier releases; kept so their settings still load.
     pub const MAX_REFRESH_INTERVAL_MINUTES: i64 = 153_722_867;
 }
 
@@ -44,4 +43,7 @@ impl UIConstraints {
 
     pub const SOURCE_LIST_MIN_WIDTH: i32 = 240;
     pub const SOURCE_LIST_MAX_WIDTH: i32 = 480;
+
+    pub const FONT_SCALE_MIN: f64 = 0.5;
+    pub const FONT_SCALE_MAX: f64 = 2.0;
 }

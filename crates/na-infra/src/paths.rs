@@ -1,6 +1,8 @@
-//! XDG directory layout matching Python `config/constants.py::Paths`.
+//! XDG directory layout and safekeeping of unreadable user files.
 
+use std::io;
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use na_core::constants::AppMeta;
 use suite_platform::{PlatformError, XdgPaths, ensure_dir_0700};
@@ -53,4 +55,22 @@ impl AppPaths {
         ensure_dir_0700(&self.site_icon_cache_dir)?;
         Ok(())
     }
+}
+
+/// Copy a damaged user file next to itself before anything can overwrite it.
+///
+/// The name depends on the file's modification time, so restarting with the same
+/// damaged file does not pile up copies.
+pub fn back_up_damaged_file(path: &Path) -> io::Result<PathBuf> {
+    let modified = std::fs::metadata(path)?
+        .modified()?
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |age| age.as_secs());
+    let mut name = path.as_os_str().to_os_string();
+    name.push(format!(".corrupt-{modified}"));
+    let backup = PathBuf::from(name);
+    if !backup.exists() {
+        std::fs::copy(path, &backup)?;
+    }
+    Ok(backup)
 }

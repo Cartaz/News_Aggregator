@@ -88,10 +88,10 @@ pub fn extract_icon_links(html: &str, base_url: &str) -> Vec<String> {
             .split_whitespace()
             .map(|t| t.to_ascii_lowercase())
             .collect();
+        // `mask-icon` is always SVG, which is never used.
         let is_icon = rel_tokens.contains("icon")
             || rel_tokens.contains("shortcut")
-            || rel_tokens.contains("apple-touch-icon")
-            || rel_tokens.contains("mask-icon");
+            || rel_tokens.contains("apple-touch-icon");
         if !is_icon {
             continue;
         }
@@ -102,13 +102,11 @@ pub fn extract_icon_links(html: &str, base_url: &str) -> Vec<String> {
         let media_type = get_attr(&attrs, "type").unwrap_or("").to_ascii_lowercase();
         let href_path = href.split('?').next().unwrap_or("").to_ascii_lowercase();
 
-        let mut score = 0i32;
-        if rel_tokens.contains("mask-icon") {
-            score += 120;
-        }
         if media_type == "image/svg+xml" || href_path.ends_with(".svg") {
-            score += 90;
+            continue;
         }
+
+        let mut score = 0i32;
         if rel_tokens.contains("icon") {
             score += 50;
         }
@@ -119,7 +117,7 @@ pub fn extract_icon_links(html: &str, base_url: &str) -> Vec<String> {
         scored.push((score, href.to_string()));
     }
 
-    // Stable descending sort by score (matching Python `sorted(..., key=lambda e: e[0], reverse=True)`)
+    // Stable descending sort by score
     scored.sort_by_key(|entry| std::cmp::Reverse(entry.0));
     let base = Url::parse(base_url).ok();
     scored
@@ -158,7 +156,7 @@ pub fn origin_for_source(source: &FeedSource) -> Option<String> {
     None
 }
 
-/// Extract `scheme://host[:port]` (preserving default-free host:port as Python urlparse does).
+/// Extract `scheme://host[:port]` (default ports omitted).
 pub fn origin_from_url(raw: &str) -> Option<String> {
     let parsed = Url::parse(raw.trim()).ok()?;
     let scheme = parsed.scheme();
@@ -184,55 +182,24 @@ pub fn icon_cache_key(origin: &str) -> String {
     hex[..24].to_string()
 }
 
-/// Sniff icon file extension from magic bytes, Content-Type, or URL path suffix.
-pub fn icon_extension(data: &[u8], url: &str, content_type: &str) -> Option<&'static str> {
-    let head = trim_ascii_start(&data[..data.len().min(1024)]);
-    let kind = content_type
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-
-    if kind == "image/svg+xml"
-        || head.starts_with(b"<svg")
-        || (head.starts_with(b"<?xml") && head.windows(4).any(|w| w == b"<svg"))
-    {
-        return Some(".svg");
-    }
+/// Detect a raster icon format from its magic bytes only.
+///
+/// Content-Type and URL suffix are not trusted (sites answer `/favicon.ico` with
+/// HTML), and SVG is rejected: rendering untrusted SVG can crash or hang the app.
+pub fn icon_extension(data: &[u8]) -> Option<&'static str> {
     if data.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return Some(".png");
+        Some("png")
+    } else if data.starts_with(b"\x00\x00\x01\x00") {
+        Some("ico")
+    } else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        Some("gif")
+    } else if data.starts_with(b"\xff\xd8\xff") {
+        Some("jpg")
+    } else if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        Some("webp")
+    } else {
+        None
     }
-    if data.starts_with(b"\x00\x00\x01\x00") {
-        return Some(".ico");
-    }
-    if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
-        return Some(".gif");
-    }
-    if data.starts_with(b"\xff\xd8\xff") {
-        return Some(".jpg");
-    }
-    if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
-        return Some(".webp");
-    }
-
-    let path = Url::parse(url)
-        .map(|u| u.path().to_ascii_lowercase())
-        .unwrap_or_else(|_| url.to_ascii_lowercase());
-    for suffix in [".svg", ".png", ".ico", ".gif", ".jpg", ".jpeg", ".webp"] {
-        if path.ends_with(suffix) {
-            return Some(if suffix == ".jpeg" { ".jpg" } else { suffix });
-        }
-    }
-    None
-}
-
-fn trim_ascii_start(bytes: &[u8]) -> &[u8] {
-    let start = bytes
-        .iter()
-        .position(|b| !b.is_ascii_whitespace())
-        .unwrap_or(bytes.len());
-    &bytes[start..]
 }
 
 fn absolute_http_urls(hrefs: &[String], base_url: &str) -> Vec<String> {

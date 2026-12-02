@@ -40,7 +40,7 @@ sha2 = "0.10"
 tempfile = "3.15"
 thiserror = "2.0"
 tiny-skia = "0.11.4"
-tokio = { version = "1.43", default-features = false, features = ["rt", "rt-multi-thread", "time", "sync", "signal", "macros", "process", "io-util"] }
+tokio = { version = "1.43", default-features = false, features = ["rt", "rt-multi-thread", "time", "sync", "signal", "macros", "process", "io-util", "net"] }
 tokio-util = "0.7"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }

@@ -5,11 +5,13 @@
 //! - Zero busy-polling timers: tray commands, feed events, and POSIX `SIGINT`/`SIGTERM`
 //!   all suspend on async channels/signals (0.0% idle CPU).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::os::unix::net::UnixDatagram;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures_util::StreamExt;
 use futures_util::stream::{self, BoxStream};
 use iced::alignment::{Horizontal, Vertical};
 use iced::keyboard::{self, Key, Modifiers};
@@ -38,6 +40,7 @@ use na_infra::feed_manager::{FeedEvent, FeedManager, RefreshAllReport};
 use na_infra::http::ReqwestHttpClient;
 use na_infra::paths::AppPaths;
 use na_infra::settings_store::SettingsManager;
+use na_infra::single_instance::{InstanceGuard, next_show_request};
 use na_infra::site_icon_service::SiteIconService;
 use suite_dbus::DesktopNotifier;
 use suite_ui::{ThemeTokens, neu_inset, neu_raised_soft, neu_raised_strong, styles};
@@ -51,6 +54,9 @@ use crate::widgets::{
     font_regular, font_semibold, modal_surface, neu_btn, neu_icon_btn, neu_text_field, neu_toggle,
     scaled_px, toast_overlay,
 };
+
+/// Article row height (72) plus its divider (1).
+const ROW_PITCH: f32 = 73.0;
 
 #[derive(Debug, Clone)]
 pub struct AppFlags {
@@ -70,6 +76,7 @@ pub enum ModalState {
         title: String,
         category: String,
         url: String,
+        enabled: bool,
     },
     RemoveFeed {
         source_id: String,
@@ -98,7 +105,6 @@ struct ToastState {
 
 #[derive(Debug, Clone)]
 pub enum Message {
-    WindowOpened(window::Id),
     WindowResized(window::Id, Size),
     CloseRequested(window::Id),
     GeometrySettled(u64),
@@ -144,6 +150,7 @@ pub enum Message {
 
     EditTitleChanged(String),
     EditCategoryChanged(String),
+    EditToggleEnabled,
     SubmitEditFeed,
     EditFeedCompleted(Result<FeedSource, String>),
 
@@ -163,6 +170,7 @@ pub enum Message {
     // Background events
     FeedEventReceived(FeedEvent),
     SiteIconResolved(String, PathBuf),
+    SiteIconMissed(String),
     TrayCommandReceived(TrayCommand),
     ToastExpired(u64),
     HideToTray,
@@ -179,6 +187,9 @@ pub struct NewsApp {
     notifier: DesktopNotifier,
     tray: Option<TrayService>,
     tray_rx: Arc<Mutex<Option<tokio_mpsc::UnboundedReceiver<TrayCommand>>>>,
+    /// Keeps the data directory locked until the process ends.
+    _instance: InstanceGuard,
+    instance_socket: Arc<Mutex<Option<UnixDatagram>>>,
 
     main_window: Option<window::Id>,
     window_size: Size,
@@ -209,6 +220,11 @@ pub struct NewsApp {
 
     refresh_state: RefreshState,
     refresh_cancel: Option<CancellationToken>,
+    /// Automatic refreshes must not interrupt the user with a toast.
+    refresh_requested_by_user: bool,
+    pending_icons: HashSet<String>,
+    /// Problem found at startup, shown as soon as a window is open.
+    startup_problem: Option<String>,
 
     modal: Option<ModalState>,
     modal_busy: bool,
@@ -221,10 +237,11 @@ pub struct NewsApp {
 }
 
 impl NewsApp {
-    pub fn new(flags: AppFlags) -> (Self, Task<Message>) {
-        let paths = AppPaths::from_xdg();
-        let _ = paths.ensure_user_dirs();
-        na_infra::diagnostics::init_logging(paths.log_file.clone());
+    pub fn new(
+        flags: AppFlags,
+        paths: AppPaths,
+        mut instance: InstanceGuard,
+    ) -> (Self, Task<Message>) {
         info!("Avvio {} v{}", AppMeta::NAME, AppMeta::VERSION);
 
         let settings_mgr = Arc::new(SettingsManager::new(paths.settings_file.clone()));
@@ -237,6 +254,7 @@ impl NewsApp {
             }));
         let feed_mgr = FeedManager::new(paths.feeds_file.clone(), Arc::clone(&http));
         let _ = feed_mgr.set_max_items_per_feed(settings.max_items_per_feed as usize);
+        let startup_problem = feed_mgr.load_problem().map(str::to_string);
         let icon_svc = SiteIconService::new(paths.site_icon_cache_dir.clone(), http);
         let notifier = create_notifier();
 
@@ -263,6 +281,8 @@ impl NewsApp {
             notifier,
             tray,
             tray_rx: Arc::new(Mutex::new(tray_rx)),
+            instance_socket: Arc::new(Mutex::new(instance.take_socket())),
+            _instance: instance,
             main_window: None,
             window_size,
             geometry_gen: 0,
@@ -287,6 +307,9 @@ impl NewsApp {
             search_input_id: text_input::Id::unique(),
             refresh_state: RefreshState::default(),
             refresh_cancel: None,
+            refresh_requested_by_user: false,
+            pending_icons: HashSet::new(),
+            startup_problem,
             modal: None,
             modal_busy: false,
             toast: None,
@@ -300,13 +323,13 @@ impl NewsApp {
         let icon_tasks = app.sync_all();
         tasks.push(icon_tasks);
 
-        if !flags.start_hidden {
-            let (_, open_task) = window::open(Self::window_settings(&app.settings));
-            tasks.push(open_task.map(Message::WindowOpened));
+        // Without a tray a hidden application could never be shown again.
+        if !flags.start_hidden || !app.tray_available() {
+            tasks.push(app.open_window());
         }
 
         if flags.autostart {
-            tasks.push(app.start_refresh_all());
+            tasks.push(app.start_refresh_all(false));
         }
 
         (app, Task::batch(tasks))
@@ -327,6 +350,28 @@ impl NewsApp {
             },
             ..Default::default()
         }
+    }
+
+    fn tray_available(&self) -> bool {
+        self.tray.as_ref().is_some_and(TrayService::is_available)
+    }
+
+    /// The id is stored right away so a second request cannot open another window.
+    fn open_window(&mut self) -> Task<Message> {
+        let (id, open_task) = window::open(Self::window_settings(&self.settings));
+        self.main_window = Some(id);
+        let toast_task = match self.startup_problem.take() {
+            Some(problem) => self.show_toast("Dati feed danneggiati", problem, true),
+            None => Task::none(),
+        };
+        Task::batch([open_task.discard(), toast_task])
+    }
+
+    fn close_window(&mut self, id: window::Id) -> Task<Message> {
+        if self.main_window == Some(id) {
+            self.main_window = None;
+        }
+        window::close(id)
     }
 
     pub fn title(&self, _window: window::Id) -> String {
@@ -451,6 +496,7 @@ impl NewsApp {
         let local_tz = TimeZone::system();
         for (idx, feed) in feeds.iter().enumerate() {
             let status = match feed.last_updated {
+                _ if !feed.enabled => "In pausa".to_string(),
                 Some(ts) => {
                     let z = ts.to_zoned(local_tz.clone());
                     format!("Aggiornato {}", z.strftime("%d/%m %H:%M"))
@@ -465,7 +511,9 @@ impl NewsApp {
                     Some(s)
                 }
                 None => {
-                    if !self.icon_svc.is_recently_missed(feed) {
+                    if !self.icon_svc.is_recently_missed(feed)
+                        && self.pending_icons.insert(feed.id())
+                    {
                         missing_icons.push(feed.clone());
                     }
                     None
@@ -508,7 +556,7 @@ impl NewsApp {
                 async move { (sid, s.resolve_for_source(&feed).await) },
                 |(id, opt)| match opt {
                     Some(path) => Message::SiteIconResolved(id, path),
-                    None => Message::RelativeTimeTick,
+                    None => Message::SiteIconMissed(id),
                 },
             )
         }))
@@ -608,7 +656,7 @@ impl NewsApp {
         )
     }
 
-    fn start_refresh_all(&mut self) -> Task<Message> {
+    fn start_refresh_all(&mut self, requested_by_user: bool) -> Task<Message> {
         if self.shutting_down || self.refresh_state.active {
             return Task::none();
         }
@@ -619,6 +667,7 @@ impl NewsApp {
             .filter(|s| s.enabled)
             .count();
         self.refresh_state.begin(RefreshScope::All, total, "");
+        self.refresh_requested_by_user = requested_by_user;
         let cancel = CancellationToken::new();
         self.refresh_cancel = Some(cancel.clone());
         let mgr = Arc::clone(&self.feed_mgr);
@@ -687,10 +736,6 @@ impl NewsApp {
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::WindowOpened(id) => {
-                self.main_window = Some(id);
-                Task::none()
-            }
             Message::WindowResized(id, size) => {
                 if self.main_window == Some(id) && size.width >= 200.0 && size.height >= 200.0 {
                     self.window_size = size;
@@ -714,16 +759,13 @@ impl NewsApp {
             }
             Message::CloseRequested(id) => {
                 self.persist_geometry_now();
-                let tray_ok = self.tray.as_ref().is_some_and(TrayService::is_available);
-                if self.settings.close_to_tray && tray_ok && !self.shutting_down {
-                    self.main_window = None;
-                    return window::close(id);
+                if self.settings.close_to_tray && self.tray_available() && !self.shutting_down {
+                    return self.close_window(id);
                 }
                 self.begin_shutdown()
             }
             Message::HideToTray => {
-                let tray_ok = self.tray.as_ref().is_some_and(TrayService::is_available);
-                if !tray_ok {
+                if !self.tray_available() {
                     return self.show_toast(
                         "Tray non disponibile",
                         "La finestra resta aperta su questo desktop.",
@@ -731,22 +773,21 @@ impl NewsApp {
                     );
                 }
                 self.persist_geometry_now();
-                if let Some(id) = self.main_window.take() {
-                    return window::close(id);
+                match self.main_window {
+                    Some(id) => self.close_window(id),
+                    None => Task::none(),
                 }
-                Task::none()
             }
             Message::ForceQuit | Message::PosixSignal => self.begin_shutdown(),
 
             Message::TrayCommandReceived(cmd) => match cmd {
                 TrayCommand::ShowWindow => {
                     let sync_task = self.sync_all();
-                    if let Some(id) = self.main_window {
-                        Task::batch([sync_task, window::gain_focus(id)])
-                    } else {
-                        let (_, open_task) = window::open(Self::window_settings(&self.settings));
-                        Task::batch([sync_task, open_task.map(Message::WindowOpened)])
-                    }
+                    let window_task = match self.main_window {
+                        Some(id) => window::gain_focus(id),
+                        None => self.open_window(),
+                    };
+                    Task::batch([sync_task, window_task])
                 }
                 TrayCommand::RefreshAll => {
                     if self.refresh_state.active {
@@ -756,7 +797,7 @@ impl NewsApp {
                             true,
                         )
                     } else {
-                        self.start_refresh_all()
+                        self.start_refresh_all(true)
                     }
                 }
                 TrayCommand::Quit => self.begin_shutdown(),
@@ -928,7 +969,7 @@ impl NewsApp {
                         true,
                     );
                 }
-                self.start_refresh_all()
+                self.start_refresh_all(true)
             }
 
             Message::RefreshSelectedFeed => {
@@ -953,8 +994,8 @@ impl NewsApp {
                 if self.shutting_down || self.refresh_state.active {
                     return Task::none();
                 }
-                info!("Auto-refresh triggered");
-                self.start_refresh_all()
+                info!("Aggiornamento automatico avviato");
+                self.start_refresh_all(false)
             }
 
             Message::RelativeTimeTick => {
@@ -966,6 +1007,9 @@ impl NewsApp {
                 self.refresh_state.finish();
                 self.refresh_cancel = None;
                 let sync_task = self.sync_all();
+                if !self.refresh_requested_by_user {
+                    return sync_task;
+                }
                 let title = if report.failed > 0 {
                     "Aggiornamento completato con errori"
                 } else {
@@ -1017,6 +1061,7 @@ impl NewsApp {
                     title: feed.title,
                     category: feed.category,
                     url: feed.url,
+                    enabled: feed.enabled,
                 });
                 Task::none()
             }
@@ -1148,11 +1193,18 @@ impl NewsApp {
                 }
                 Task::none()
             }
+            Message::EditToggleEnabled => {
+                if let Some(ModalState::EditFeed { enabled, .. }) = &mut self.modal {
+                    *enabled = !*enabled;
+                }
+                Task::none()
+            }
             Message::SubmitEditFeed => {
                 let Some(ModalState::EditFeed {
                     source_id,
                     title,
                     category,
+                    enabled,
                     ..
                 }) = self.modal.clone()
                 else {
@@ -1165,7 +1217,7 @@ impl NewsApp {
                 let mgr = Arc::clone(&self.feed_mgr);
                 Task::perform(
                     async move {
-                        mgr.update_feed(&source_id, &title, &category)
+                        mgr.update_feed(&source_id, &title, &category, enabled)
                             .map_err(|e| e.to_string())
                     },
                     Message::EditFeedCompleted,
@@ -1240,7 +1292,8 @@ impl NewsApp {
             Message::SettingsScaleDelta(delta) => {
                 if let Some(ModalState::Settings { scale, .. }) = &mut self.modal {
                     *scale = ((*scale + delta) * 100.0).round() / 100.0;
-                    *scale = scale.clamp(0.75, 1.5);
+                    *scale =
+                        scale.clamp(UIConstraints::FONT_SCALE_MIN, UIConstraints::FONT_SCALE_MAX);
                 }
                 Task::none()
             }
@@ -1324,29 +1377,24 @@ impl NewsApp {
                     count,
                     ..
                 } => {
-                    let nav = self.sync_navigation();
-                    if self.settings.notify_new_items && count > 0 {
-                        let notifier = self.notifier.clone();
-                        let notify_task = Task::perform(
-                            async move {
-                                notify_new_items(&notifier, count, &source_title).await;
-                            },
-                            |()| Message::RelativeTimeTick,
-                        );
-                        return Task::batch([nav, notify_task]);
+                    // Navigation was already refreshed by `FeedRefreshCompleted`.
+                    if !self.settings.notify_new_items || count == 0 {
+                        return Task::none();
                     }
-                    nav
+                    let notifier = self.notifier.clone();
+                    Task::future(async move {
+                        notify_new_items(&notifier, count, &source_title).await;
+                    })
+                    .discard()
                 }
-                FeedEvent::ItemReadChanged { item_id, .. } => {
-                    self.apply_read_in_place(&item_id);
-                    self.sync_navigation()
-                }
-                FeedEvent::FeedAdded { .. }
-                | FeedEvent::FeedRemoved { .. }
-                | FeedEvent::FeedUpdated { .. } => self.sync_navigation(),
             },
 
+            Message::SiteIconMissed(source_id) => {
+                self.pending_icons.remove(&source_id);
+                Task::none()
+            }
             Message::SiteIconResolved(source_id, path) => {
+                self.pending_icons.remove(&source_id);
                 let path_str = path.display().to_string();
                 self.icons.ensure_favicon(&path_str);
                 for row in &mut self.source_rows {
@@ -1388,7 +1436,6 @@ impl NewsApp {
     }
 
     fn ensure_article_row_visible(&mut self, row_idx: usize) -> Task<Message> {
-        const ROW_PITCH: f32 = 73.0;
         let row_top = row_idx as f32 * ROW_PITCH;
         let row_bottom = row_top + ROW_PITCH;
         let view_top = self.article_scroll_y;
@@ -1417,7 +1464,7 @@ impl NewsApp {
         let ctrl = modifiers.control();
         let shift = modifiers.shift();
 
-        // Ctrl+Q always quits (even when a modal is open, matching Main.qml:47)
+        // Ctrl+Q always quits (even when a modal is open)
         if ctrl
             && let Key::Character(ref c) = key
             && c.eq_ignore_ascii_case("q")
@@ -1492,12 +1539,6 @@ impl NewsApp {
                 iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
                     Some(Message::KeyPressed(key, modifiers))
                 }
-                iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
-                    Some(Message::SidebarMouseMoved(position.x))
-                }
-                iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
-                    iced::mouse::Button::Left,
-                )) => Some(Message::SidebarDragEnd),
                 _ => None,
             }),
             Subscription::run(posix_signal_stream),
@@ -1506,7 +1547,24 @@ impl NewsApp {
                 tray_command_stream(Arc::clone(&self.tray_rx)),
             ),
             Subscription::run_with_id("feed-events", feed_event_stream(Arc::clone(&self.feed_mgr))),
+            Subscription::run_with_id(
+                "instance-requests",
+                show_request_stream(Arc::clone(&self.instance_socket)),
+            ),
         ];
+
+        // Mouse motion wakes the application only while the separator is dragged.
+        if self.sidebar_dragging {
+            subs.push(event::listen_with(|ev, _status, _id| match ev {
+                iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
+                    Some(Message::SidebarMouseMoved(position.x))
+                }
+                iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+                    iced::mouse::Button::Left,
+                )) => Some(Message::SidebarDragEnd),
+                _ => None,
+            }));
+        }
 
         let interval_secs = (self.settings.refresh_interval_minutes.max(1) as u64) * 60;
         subs.push(
@@ -2117,7 +2175,7 @@ impl NewsApp {
             .padding([8, 18])
             .radius(ThemeTokens::CARD_RADIUS);
 
-        // Compute responsive article list panel width matching Main.qml:354
+        // Compute responsive article list panel width
         let shell_margin = if compact { 14.0 } else { 20.0 };
         let workspace_gap = if compact { 12.0 } else { 14.0 };
         let sep_w = if compact { 0.0 } else { 6.0 + workspace_gap };
@@ -2185,7 +2243,6 @@ impl NewsApp {
         } else {
             // Windowed virtualization: only build & shape `[first - 2 .. last + 2]` visible rows
             // so 200-500 articles never bloat cosmic-text caches or layout time.
-            const ROW_PITCH: f32 = 73.0;
             let total_rows = self.visible_articles.len();
             let max_scroll_y = (total_rows as f32 * ROW_PITCH - self.article_viewport_h).max(0.0);
             let clamped_scroll_y = self.article_scroll_y.clamp(0.0, max_scroll_y);
@@ -2541,6 +2598,7 @@ impl NewsApp {
                 title,
                 category,
                 url,
+                enabled,
                 ..
             } => (
                 "Sorgente",
@@ -2568,6 +2626,14 @@ impl NewsApp {
                         Some(Message::SubmitEditFeed),
                         None,
                     ),
+                    row![
+                        text("Includi negli aggiornamenti")
+                            .size(scaled_px(12.0, fs))
+                            .color(ThemeTokens::MUTED)
+                            .width(Length::Fill),
+                        neu_toggle(*enabled, Message::EditToggleEnabled),
+                    ]
+                    .align_y(Alignment::Center),
                     text(url.clone())
                         .size(scaled_px(10.0, fs))
                         .color(TEXT_MUTED),
@@ -2911,27 +2977,170 @@ fn posix_signal_stream() -> BoxStream<'static, Message> {
 fn tray_command_stream(
     rx_slot: Arc<Mutex<Option<tokio_mpsc::UnboundedReceiver<TrayCommand>>>>,
 ) -> BoxStream<'static, Message> {
-    let rx = rx_slot.lock().ok().and_then(|mut g| g.take());
-    Box::pin(stream::unfold(rx, |mut maybe_rx| async move {
-        let Some(ref mut receiver) = maybe_rx else {
-            return std::future::pending().await;
-        };
-        let cmd = receiver.recv().await?;
-        Some((Message::TrayCommandReceived(cmd), maybe_rx))
-    }))
+    // `subscription()` runs after every message: take the receiver only once polled.
+    lazy_stream(move || {
+        let rx = rx_slot.lock().ok().and_then(|mut g| g.take());
+        stream::unfold(rx, |mut maybe_rx| async move {
+            let Some(ref mut receiver) = maybe_rx else {
+                return std::future::pending().await;
+            };
+            let cmd = receiver.recv().await?;
+            Some((Message::TrayCommandReceived(cmd), maybe_rx))
+        })
+        .boxed()
+    })
+}
+
+/// Build the stream on its first poll instead of when it is described.
+fn lazy_stream(
+    build: impl FnOnce() -> BoxStream<'static, Message> + Send + 'static,
+) -> BoxStream<'static, Message> {
+    stream::once(async move { build() }).flatten().boxed()
+}
+
+/// A second launch asks this instance to show its window.
+fn show_request_stream(
+    socket_slot: Arc<Mutex<Option<UnixDatagram>>>,
+) -> BoxStream<'static, Message> {
+    lazy_stream(move || {
+        let socket = socket_slot
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+            .and_then(|socket| tokio::net::UnixDatagram::from_std(socket).ok());
+        stream::unfold(socket, |socket| async move {
+            let Some(listener) = &socket else {
+                return std::future::pending().await;
+            };
+            if let Err(err) = next_show_request(listener).await {
+                error!("Richieste di altre istanze interrotte: {err}");
+                return std::future::pending().await;
+            }
+            Some((
+                Message::TrayCommandReceived(TrayCommand::ShowWindow),
+                socket,
+            ))
+        })
+        .boxed()
+    })
 }
 
 fn feed_event_stream(feed_mgr: Arc<FeedManager>) -> BoxStream<'static, Message> {
-    let rx = feed_mgr.subscribe();
-    Box::pin(stream::unfold(rx, |mut receiver| async move {
-        loop {
-            match receiver.recv().await {
-                Ok(ev) => return Some((Message::FeedEventReceived(ev), receiver)),
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                    return std::future::pending().await;
+    lazy_stream(move || {
+        stream::unfold(feed_mgr.subscribe(), |mut receiver| async move {
+            loop {
+                match receiver.recv().await {
+                    Ok(ev) => return Some((Message::FeedEventReceived(ev), receiver)),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        return std::future::pending().await;
+                    }
                 }
             }
+        })
+        .boxed()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use na_infra::single_instance::{self, InstanceClaim};
+
+    fn app_in(dir: &tempfile::TempDir, start_hidden: bool) -> NewsApp {
+        let paths = AppPaths::in_root(dir.path());
+        paths.ensure_user_dirs().unwrap();
+        let Ok(InstanceClaim::Primary(instance)) = single_instance::claim(&paths.data_dir) else {
+            panic!("the temporary data directory must be free");
+        };
+        let flags = AppFlags {
+            autostart: false,
+            enable_tray: false,
+            start_hidden,
+        };
+        NewsApp::new(flags, paths, instance).0
+    }
+
+    fn report(success: usize, failed: usize) -> RefreshAllReport {
+        RefreshAllReport {
+            success,
+            failed,
+            cancelled: 0,
+            errors: Vec::new(),
         }
-    }))
+    }
+
+    #[test]
+    fn hidden_start_without_tray_opens_the_window() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(app_in(&dir, true).main_window.is_some());
+    }
+
+    #[test]
+    fn showing_twice_reuses_the_same_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(&dir, false);
+        app.main_window = None;
+        let _ = app.update(Message::TrayCommandReceived(TrayCommand::ShowWindow));
+        let first = app.main_window;
+        assert!(first.is_some());
+        let _ = app.update(Message::TrayCommandReceived(TrayCommand::ShowWindow));
+        assert_eq!(app.main_window, first);
+    }
+
+    #[test]
+    fn only_requested_refreshes_show_a_toast() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(&dir, false);
+
+        let _ = app.update(Message::AutoRefreshTick);
+        let _ = app.update(Message::RefreshAllCompleted(report(1, 1)));
+        assert!(app.toast.is_none());
+        assert!(!app.refresh_state.active);
+
+        let _ = app.update(Message::RefreshAll);
+        let _ = app.update(Message::RefreshAllCompleted(report(2, 0)));
+        assert_eq!(app.toast.unwrap().message, "2 feed aggiornati");
+    }
+
+    #[test]
+    fn damaged_feeds_are_reported_when_the_window_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::in_root(dir.path());
+        paths.ensure_user_dirs().unwrap();
+        std::fs::write(&paths.feeds_file, "{").unwrap();
+        let app = app_in(&dir, false);
+        assert!(app.toast.unwrap().is_error);
+    }
+
+    #[test]
+    fn missing_icons_are_requested_once_until_resolved() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(&dir, false);
+        let feed = app.feed_mgr.add("https://a.example/feed.xml", "A").unwrap();
+        let _ = app.sync_navigation();
+        assert!(app.pending_icons.contains(&feed.id()));
+        let _ = app.update(Message::SiteIconMissed(feed.id()));
+        assert!(app.pending_icons.is_empty());
+    }
+
+    #[test]
+    fn edit_modal_can_pause_a_feed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(&dir, false);
+        let feed = app.feed_mgr.add("https://a.example/feed.xml", "A").unwrap();
+        let _ = app.sync_all();
+        let row = app
+            .source_rows
+            .iter()
+            .position(|row| row.identifier == feed.id())
+            .unwrap();
+        let _ = app.update(Message::SelectSource(row));
+        let _ = app.update(Message::OpenEditFeed);
+        let _ = app.update(Message::EditToggleEnabled);
+        let Some(ModalState::EditFeed { enabled, .. }) = app.modal else {
+            panic!("edit modal must be open");
+        };
+        assert!(!enabled);
+    }
 }

@@ -2,13 +2,14 @@
 //! - SettingsManager atomic writes, corruption fallback, unknown-key tolerance
 //! - FeedManager two-speed persistence, 304 conditional cache, cached URL invalidation,
 //!   48h pruning, epoch staleness rejection, concurrent refresh_all
-//! - SiteIconService mask-icon preference, cache hits without network, `.miss` TTL
+//! - SiteIconService raster-only candidates, cache hits without network, `.miss` TTL
 //! - Rotating log tail bounds & tray icon 64x64 ARGB32 badge rendering
-//! - Backward compatibility on an isolated copy of real Python user data (when present)
+//! - Compatibility with user data written by earlier releases (anonymous fixture)
+//! - Single instance
 
 use std::collections::VecDeque;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -22,8 +23,8 @@ use na_infra::feed_manager::{FeedEvent, FeedManager};
 use na_infra::http::{BoxFuture, FeedRequest, HttpClient, HttpFetchResult};
 use na_infra::paths::AppPaths;
 use na_infra::settings_store::SettingsManager;
+use na_infra::single_instance::{self, InstanceClaim};
 use na_infra::site_icon_service::SiteIconService;
-use serde_json::json;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
@@ -171,20 +172,16 @@ fn settings_manager_atomic_persistence_and_corruption_fallback() {
     assert_eq!(mgr.snapshot().refresh_interval_minutes, 15);
 
     let updated = mgr
-        .update_json(
-            json!({"refresh_interval_minutes": 30, "show_unread_only": true})
-                .as_object()
-                .unwrap(),
-        )
+        .update(|s| {
+            s.refresh_interval_minutes = 30;
+            s.show_unread_only = true;
+        })
         .unwrap();
     assert_eq!(updated.refresh_interval_minutes, 30);
     assert!(updated.show_unread_only);
 
     // Invalid change leaves canonical state untouched
-    assert!(
-        mgr.update_json(json!({"refresh_interval_minutes": -5}).as_object().unwrap())
-            .is_err()
-    );
+    assert!(mgr.update(|s| s.refresh_interval_minutes = -5).is_err());
     assert_eq!(mgr.snapshot().refresh_interval_minutes, 30);
 
     // Reload from disk
@@ -196,6 +193,149 @@ fn settings_manager_atomic_persistence_and_corruption_fallback() {
     fs::write(&paths.settings_file, [0xffu8, 0xfe]).unwrap();
     let recovered = SettingsManager::new(paths.settings_file.clone());
     assert_eq!(recovered.snapshot().window_width, 1280);
+
+    // …and the damaged file survives the next save
+    recovered.update(|s| s.window_width = 1300).unwrap();
+    let backups = corrupt_copies(&paths.config_dir);
+    assert_eq!(backups.len(), 1);
+    assert_eq!(fs::read(&backups[0]).unwrap(), [0xffu8, 0xfe]);
+}
+
+fn corrupt_copies(dir: &Path) -> Vec<PathBuf> {
+    fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.to_string_lossy().contains(".corrupt-"))
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// 1b. Damaged feeds.json, deferred persistence and single instance
+// ---------------------------------------------------------------------------
+
+#[test]
+fn damaged_feeds_file_is_copied_before_being_overwritten() {
+    let damaged: [&[u8]; 4] = [
+        b"{\"sources\": [{\"url\": \"https://a.example",
+        b"\xff\xfe",
+        b"[]",
+        br#"{"sources": [{"url": "https://a.example", "title": 3}, {"url": "https://b.example"}]}"#,
+    ];
+    for content in damaged {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("feeds.json");
+        fs::write(&path, content).unwrap();
+
+        let mgr = FeedManager::new(path.clone(), MockHttp::from_queue(vec![]));
+        assert!(mgr.load_problem().is_some());
+        mgr.add("https://new.example/feed.xml", "").unwrap();
+        // Restarting on a file that is now valid must not create further copies.
+        let again = FeedManager::new(path.clone(), MockHttp::from_queue(vec![]));
+        assert!(again.load_problem().is_none());
+
+        let backups = corrupt_copies(dir.path());
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read(&backups[0]).unwrap(), content);
+    }
+}
+
+#[test]
+fn unreadable_feeds_file_is_never_overwritten() {
+    // A directory in place of the file fails to read for every user, root included.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("feeds.json");
+    fs::create_dir(&path).unwrap();
+    let mgr = FeedManager::new(path.clone(), MockHttp::from_queue(vec![]));
+    assert!(mgr.load_problem().is_some());
+    assert!(mgr.add("https://new.example/feed.xml", "").is_err());
+    assert!(path.is_dir());
+}
+
+#[tokio::test]
+async fn read_state_is_saved_after_the_delay_and_on_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("feeds.json");
+    fs::copy(fixture("feeds.json"), &path).unwrap();
+    let unread = |path: &Path| {
+        FeedManager::new(path.to_path_buf(), MockHttp::from_queue(vec![]))
+            .get_all()
+            .iter()
+            .flat_map(|source| source.items.clone())
+            .filter(|item| !item.read)
+            .count()
+    };
+    assert_eq!(unread(&path), 1);
+
+    let open =
+        |delay| FeedManager::with_flush_delay(path.clone(), MockHttp::from_queue(vec![]), delay);
+    let mgr = open(Duration::from_millis(20));
+    let source = mgr.get_all().remove(0);
+    mgr.mark_read(&source.id(), &source.items[1].id).unwrap();
+    assert!(mgr.has_pending_changes());
+    assert_eq!(unread(&path), 1);
+    for _ in 0..100 {
+        if !mgr.has_pending_changes() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(unread(&path), 0);
+
+    fs::copy(fixture("feeds.json"), &path).unwrap();
+    let mgr = open(Duration::from_secs(3600));
+    mgr.mark_read(&source.id(), &source.items[1].id).unwrap();
+    mgr.close();
+    assert_eq!(unread(&path), 0);
+}
+
+#[tokio::test]
+async fn paused_feeds_are_skipped_by_refresh_all_and_persisted() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("feeds.json");
+    let http = MockHttp::from_queue(vec![]);
+    let mgr = FeedManager::new(path.clone(), http.clone());
+    let source = mgr.add("https://a.example/feed.xml", "A").unwrap();
+    mgr.update_feed(&source.id(), "A", "", false).unwrap();
+
+    let report = mgr
+        .refresh_all(|_, _, _| {}, CancellationToken::new())
+        .await;
+    assert_eq!((report.success, report.failed), (0, 0));
+    assert!(http.feed_calls().is_empty());
+    let reloaded = FeedManager::new(path, MockHttp::from_queue(vec![]));
+    assert!(!reloaded.get(&source.id()).unwrap().enabled);
+}
+
+#[tokio::test]
+async fn second_instance_is_rejected_and_can_ask_for_the_window() {
+    let dir = tempfile::tempdir().unwrap();
+    // A crashed instance leaves its socket behind.
+    drop(std::os::unix::net::UnixDatagram::bind(dir.path().join("instance.sock")).unwrap());
+
+    let InstanceClaim::Primary(mut guard) = single_instance::claim(dir.path()).unwrap() else {
+        panic!("first instance must own the directory");
+    };
+    assert!(matches!(
+        single_instance::claim(dir.path()).unwrap(),
+        InstanceClaim::AlreadyRunning
+    ));
+
+    let socket = tokio::net::UnixDatagram::from_std(guard.take_socket().unwrap()).unwrap();
+    single_instance::request_show(dir.path()).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        single_instance::next_show_request(&socket),
+    )
+    .await
+    .expect("show request must arrive")
+    .unwrap();
+
+    drop(guard);
+    assert!(matches!(
+        single_instance::claim(dir.path()).unwrap(),
+        InstanceClaim::Primary(_)
+    ));
 }
 
 // ---------------------------------------------------------------------------
@@ -377,18 +517,22 @@ async fn feed_manager_refresh_all_pre_cancelled_does_zero_network() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn site_icon_service_prefers_mask_icon_and_caches_without_re_fetching() {
+async fn site_icon_service_skips_svg_and_unshowable_icons_and_caches() {
     let dir = tempfile::tempdir().unwrap();
     let cache_dir = dir.path().join("icons");
     let homepage = br#"<html><head>
+        <link rel="icon" type="image/png" href="/huge.png" sizes="64x64">
         <link rel="icon" type="image/png" href="/favicon-32.png" sizes="32x32">
         <link rel="mask-icon" type="image/svg+xml" href="/brand.svg">
     </head></html>"#
         .to_vec();
-    let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\"><path d=\"M0 0h16v16z\"/></svg>".to_vec();
+    let png = fs::read(fixture("icon.png")).unwrap();
+    // Same file, but its header declares 20000x20000 pixels.
+    let mut huge = png.clone();
+    huge[16..24].copy_from_slice(&[0, 0, 0x4E, 0x20, 0, 0, 0x4E, 0x20]);
 
     let hp = homepage.clone();
-    let sv = svg.clone();
+    let good = png.clone();
     let mock = MockHttp::with_resource_handler(Box::new(move |url| {
         if url == "https://example.com/" {
             Ok(HttpFetchResult {
@@ -399,14 +543,20 @@ async fn site_icon_service_prefers_mask_icon_and_caches_without_re_fetching() {
                 final_url: url.to_string(),
                 content_type: "text/html".to_string(),
             })
-        } else if url == "https://example.com/brand.svg" {
+        } else if url == "https://example.com/huge.png"
+            || url == "https://example.com/favicon-32.png"
+        {
             Ok(HttpFetchResult {
-                content: sv.clone(),
+                content: if url.ends_with("huge.png") {
+                    huge.clone()
+                } else {
+                    good.clone()
+                },
                 etag: String::new(),
                 last_modified: String::new(),
                 not_modified: false,
                 final_url: url.to_string(),
-                content_type: "image/svg+xml".to_string(),
+                content_type: "image/png".to_string(),
             })
         } else {
             Err(FeedError::fetch(url, "unexpected", Some(404)))
@@ -417,24 +567,28 @@ async fn site_icon_service_prefers_mask_icon_and_caches_without_re_fetching() {
     let source = FeedSource::new("https://example.com/feed.xml", "Example");
 
     let resolved = service.resolve_for_source(&source).await.unwrap();
-    assert_eq!(resolved.extension().and_then(|e| e.to_str()), Some("svg"));
-    assert_eq!(fs::read(&resolved).unwrap(), svg);
+    assert_eq!(resolved.extension().and_then(|e| e.to_str()), Some("png"));
+    assert_eq!(fs::read(&resolved).unwrap(), png);
     assert_eq!(
         mock.res_calls(),
-        vec!["https://example.com/", "https://example.com/brand.svg"]
+        vec![
+            "https://example.com/",
+            "https://example.com/huge.png",
+            "https://example.com/favicon-32.png"
+        ]
     );
     assert_eq!(service.cached_icon_for(&source), Some(resolved.clone()));
 
     // Second lookup must hit cache with zero additional HTTP calls
     let cached_again = service.resolve_for_source(&source).await.unwrap();
     assert_eq!(cached_again, resolved);
-    assert_eq!(mock.res_calls().len(), 2);
+    assert_eq!(mock.res_calls().len(), 3);
 
-    // Pre-existing cache key compat with Python naming (`<sha256[..24]>.png`)
+    // Icons cached by earlier releases (`<sha256[..24]>.png`) are still found
     let other = FeedSource::new("https://other.example/rss.xml", "Other");
     let key = icon_cache_key("https://other.example");
     let pre = cache_dir.join(format!("{key}.png"));
-    fs::write(&pre, b"\x89PNG\r\n\x1a\nfixture").unwrap();
+    fs::write(&pre, fs::read(fixture("icon.png")).unwrap()).unwrap();
     assert_eq!(service.cached_icon_for(&other), Some(pre));
 }
 
@@ -442,7 +596,7 @@ async fn site_icon_service_prefers_mask_icon_and_caches_without_re_fetching() {
 async fn site_icon_service_concurrent_same_origin_waiters_both_receive_icon() {
     let dir = tempfile::tempdir().unwrap();
     let cache_dir = dir.path().join("icons");
-    let png = b"\x89PNG\r\n\x1a\nshared-icon-bytes".to_vec();
+    let png = fs::read(fixture("icon.png")).unwrap();
     let png_clone = png.clone();
     let mock = MockHttp::with_resource_handler(Box::new(move |url| {
         if url == "https://shared.example/" {
@@ -547,74 +701,50 @@ fn diagnostics_log_tail_and_tray_badge_rendering() {
 }
 
 // ---------------------------------------------------------------------------
-// 5. Real Python user data backward compatibility (isolated temp copy)
+// 5. Compatibility with user data written by earlier releases
 // ---------------------------------------------------------------------------
 
-#[test]
-fn backward_compatibility_on_isolated_copy_of_real_user_data() {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let Some(home) = home else {
-        return;
-    };
-    let real_settings = home.join(".config/news-aggregator/settings.json");
-    let real_feeds = home.join(".local/share/news-aggregator/feeds.json");
-    let real_icons = home.join(".local/share/news-aggregator/site-icons");
-    if !real_settings.exists() || !real_feeds.exists() {
-        return;
-    }
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
+}
 
+#[test]
+fn data_from_earlier_releases_loads_and_round_trips() {
     let tmp = tempfile::tempdir().unwrap();
     let paths = AppPaths::in_root(tmp.path());
     paths.ensure_user_dirs().unwrap();
-    fs::copy(&real_settings, &paths.settings_file).unwrap();
-    fs::copy(&real_feeds, &paths.feeds_file).unwrap();
-    if real_icons.is_dir() {
-        for entry in fs::read_dir(&real_icons).unwrap().flatten() {
-            let p = entry.path();
-            if p.is_file() {
-                let _ = fs::copy(&p, paths.site_icon_cache_dir.join(entry.file_name()));
-            }
-        }
-    }
+    fs::copy(fixture("settings.json"), &paths.settings_file).unwrap();
+    fs::copy(fixture("feeds.json"), &paths.feeds_file).unwrap();
 
-    // Load settings without resetting or losing values
-    let settings_mgr = SettingsManager::new(paths.settings_file.clone());
-    let loaded_settings = settings_mgr.snapshot();
-    assert!(loaded_settings.validate().is_ok());
+    let settings = SettingsManager::new(paths.settings_file.clone()).snapshot();
+    assert_eq!(settings.refresh_interval_minutes, 30);
+    assert_eq!(settings.max_items_per_feed, 80);
+    assert_eq!(settings.window_width, 1600);
+    assert!(!settings.close_to_tray);
 
-    // Load feeds without losing sources or items
-    let mock = MockHttp::from_queue(vec![]);
-    let feed_mgr = FeedManager::new(paths.feeds_file.clone(), mock.clone());
-    let sources = feed_mgr.get_all();
-    assert!(
-        !sources.is_empty(),
-        "expected non-empty real user feeds.json"
+    let mgr = FeedManager::new(paths.feeds_file.clone(), MockHttp::from_queue(vec![]));
+    assert_eq!(mgr.load_problem(), None);
+    let sources = mgr.get_all();
+    assert_eq!(sources.len(), 2);
+    assert_eq!(sources[0].category, "Tech");
+    assert_eq!(sources[0].http_etag, "\"abc\"");
+    assert_eq!(sources[0].items.len(), 2);
+    assert!(sources[0].items[0].read);
+    assert_eq!(sources[0].items[0].source_id, sources[0].id());
+    assert_eq!(
+        sources[0].items[1].published,
+        "2026-11-28T21:00:00Z".parse::<Timestamp>().unwrap()
     );
-    let total_items: usize = sources.iter().map(|s| s.items.len()).sum();
-    assert!(total_items > 0, "expected real user items to load");
+    assert!(!sources[1].enabled);
 
-    // Verify site icons resolve from copied Python cache with zero network
-    let icon_svc = SiteIconService::new(paths.site_icon_cache_dir.clone(), mock);
-    let cached_count = sources
-        .iter()
-        .filter(|s| icon_svc.cached_icon_for(s).is_some())
-        .count();
-    assert!(
-        cached_count > 0,
-        "expected existing Python site-icons cache hits"
-    );
-
-    // Round-trip save & reload preserves every source and item count
-    feed_mgr.save().unwrap();
+    // Saving (here: renaming a feed) and reloading preserves everything else.
+    mgr.update_feed(&sources[1].id(), "Nuovo nome", "", false)
+        .unwrap();
     let reloaded = FeedManager::new(paths.feeds_file.clone(), MockHttp::from_queue(vec![]));
-    let reloaded_sources = reloaded.get_all();
-    assert_eq!(reloaded_sources.len(), sources.len());
-    for (a, b) in sources.iter().zip(reloaded_sources.iter()) {
-        assert_eq!(a.id(), b.id());
-        assert_eq!(a.url, b.url);
-        assert_eq!(a.title, b.title);
-        assert_eq!(a.category, b.category);
-        assert_eq!(a.resolved_feed_url, b.resolved_feed_url);
-        assert_eq!(a.items.len(), b.items.len());
-    }
+    assert_eq!(reloaded.get_all()[0], sources[0]);
+    assert_eq!(reloaded.get_all()[1].title, "Nuovo nome");
+    assert!(corrupt_copies(&paths.data_dir).is_empty());
+    assert!(corrupt_copies(&paths.config_dir).is_empty());
 }

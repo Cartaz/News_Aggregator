@@ -61,7 +61,6 @@ pub trait HttpClient: Send + Sync {
 /// Production pooled HTTP client (`reqwest` primary + lazy `curl` / `curl-impersonate` WAF tier-2).
 pub struct ReqwestHttpClient {
     client: reqwest::Client,
-    enable_waf_fallback: bool,
 }
 
 impl ReqwestHttpClient {
@@ -77,15 +76,7 @@ impl ReqwestHttpClient {
                 FeedError::Generic(format!("Impossibile inizializzare client HTTP: {e}"))
             })?;
 
-        Ok(Self {
-            client,
-            enable_waf_fallback: true,
-        })
-    }
-
-    pub fn with_waf_fallback(mut self, enabled: bool) -> Self {
-        self.enable_waf_fallback = enabled;
-        self
+        Ok(Self { client })
     }
 
     async fn fetch_with_curl_fallback(
@@ -97,9 +88,6 @@ impl ReqwestHttpClient {
         if cancel.is_cancelled() {
             return Err(FeedError::Cancelled);
         }
-        if !self.enable_waf_fallback {
-            return Err(blocked);
-        }
 
         // Prefer curl-impersonate binary if installed, otherwise system curl (OpenSSL/HTTP2).
         let binary = detect_curl_fallback_binary().ok_or_else(|| blocked.clone())?;
@@ -109,9 +97,13 @@ impl ReqwestHttpClient {
         cmd.kill_on_drop(true)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .arg("--silent")
-            .arg("--show-error")
+            // The proxy's "200 Connection established" is not the site's response.
+            .arg("--suppress-connect-headers")
+            // stdout carries headers and body, so the final URL goes to stderr.
+            .arg("--write-out")
+            .arg("%{stderr}%{url_effective}")
             .arg("--location")
             .arg("--compressed")
             .arg("--max-time")
@@ -137,6 +129,7 @@ impl ReqwestHttpClient {
 
         let mut child = cmd.spawn().map_err(|_| blocked.clone())?;
         let mut stdout = child.stdout.take().ok_or_else(|| blocked.clone())?;
+        let mut stderr = child.stderr.take().ok_or_else(|| blocked.clone())?;
 
         // Read bounded headers + body (allow up to 64 KiB for redirect header blocks)
         let hard_cap = req.max_bytes.saturating_add(64 * 1024);
@@ -159,11 +152,7 @@ impl ReqwestHttpClient {
             }
             if raw.len() + n > hard_cap {
                 let _ = child.kill().await;
-                return Err(FeedError::fetch(
-                    req.url,
-                    format!("risposta oltre il limite di {} byte", req.max_bytes),
-                    None,
-                ));
+                return Err(too_large(req.url, req.max_bytes));
             }
             raw.extend_from_slice(&buf[..n]);
         }
@@ -180,23 +169,23 @@ impl ReqwestHttpClient {
         };
 
         if !exit.success() {
-            return Err(FeedError::fetch(
-                req.url,
-                format!("fallback browser fallito ({exit})"),
-                blocked.status_code(),
-            ));
+            // The original cause says more than curl's exit status.
+            debug!("Fallback {binary} fallito per {} ({exit})", req.url);
+            return Err(blocked);
         }
+        let mut effective_url = String::new();
+        let _ = stderr.read_to_string(&mut effective_url).await;
+        let final_url = match effective_url.trim() {
+            "" => req.url.to_string(),
+            url => url.to_string(),
+        };
 
         let (status, headers, body) = parse_curl_http_response(&raw).ok_or_else(|| {
             FeedError::fetch(req.url, "risposta HTTP non valida", blocked.status_code())
         })?;
 
         if body.len() > req.max_bytes {
-            return Err(FeedError::fetch(
-                req.url,
-                format!("risposta oltre il limite di {} byte", req.max_bytes),
-                Some(status),
-            ));
+            return Err(too_large(req.url, req.max_bytes));
         }
 
         let etag = find_header(&headers, "etag");
@@ -217,7 +206,7 @@ impl ReqwestHttpClient {
                     last_modified
                 },
                 not_modified: true,
-                final_url: req.url.to_string(),
+                final_url,
                 content_type,
             });
         }
@@ -251,7 +240,7 @@ impl ReqwestHttpClient {
             etag,
             last_modified,
             not_modified: false,
-            final_url: req.url.to_string(),
+            final_url,
             content_type,
         })
     }
@@ -270,20 +259,42 @@ fn classify_reqwest_error(url: &str, timeout_secs: u64, err: reqwest::Error) -> 
             None,
         ));
     }
-    let msg = err.to_string();
-    let lower = msg.to_ascii_lowercase();
-    if lower.contains("tls")
-        || lower.contains("ssl")
-        || lower.contains("handshake")
-        || lower.contains("certificate")
-    {
+    let status = err.status().map(|s| s.as_u16());
+    let is_connect = err.is_connect();
+    let cause = describe_reqwest_error(err);
+    if is_connect && is_tls_failure(&cause) {
         return PrimaryOutcome::WafBlocked(FeedError::fetch(
             url,
-            format!("errore TLS: {msg}"),
+            format!("errore TLS: {cause}"),
             None,
         ));
     }
-    PrimaryOutcome::Fatal(FeedError::fetch(url, msg, err.status().map(|s| s.as_u16())))
+    PrimaryOutcome::Fatal(FeedError::fetch(url, cause, status))
+}
+
+/// Describe a transport error by its innermost cause: reqwest's own message
+/// only says "error sending request" for DNS, TLS and refused connections alike.
+fn describe_reqwest_error(err: reqwest::Error) -> String {
+    let err = err.without_url();
+    let mut innermost: &dyn std::error::Error = &err;
+    while let Some(source) = innermost.source() {
+        innermost = source;
+    }
+    innermost.to_string()
+}
+
+fn is_tls_failure(cause: &str) -> bool {
+    let lower = cause.to_ascii_lowercase();
+    ["certificate", "handshake", "tls", "ssl", "fatal alert"]
+        .iter()
+        .any(|marker| lower.contains(marker))
+}
+
+fn too_large(url: &str, max_bytes: usize) -> FeedError {
+    FeedError::TooLarge {
+        url: url.to_string(),
+        max_bytes,
+    }
 }
 
 async fn read_limited_stream(
@@ -295,11 +306,7 @@ async fn read_limited_stream(
     if let Some(len) = response.content_length()
         && len as usize > max_bytes
     {
-        return Err(FeedError::fetch(
-            url,
-            format!("risposta oltre il limite di {max_bytes} byte"),
-            None,
-        ));
+        return Err(too_large(url, max_bytes));
     }
 
     let mut collected = Vec::new();
@@ -313,16 +320,13 @@ async fn read_limited_stream(
         let Some(chunk_res) = next else {
             break;
         };
-        let chunk = chunk_res.map_err(|e| FeedError::fetch(url, e.to_string(), None))?;
+        let chunk =
+            chunk_res.map_err(|e| FeedError::fetch(url, describe_reqwest_error(e), None))?;
         if chunk.is_empty() {
             continue;
         }
         if collected.len() + chunk.len() > max_bytes {
-            return Err(FeedError::fetch(
-                url,
-                format!("risposta oltre il limite di {max_bytes} byte"),
-                None,
-            ));
+            return Err(too_large(url, max_bytes));
         }
         collected.extend_from_slice(&chunk);
     }
@@ -409,7 +413,6 @@ impl HttpClient for ReqwestHttpClient {
         cancel: CancellationToken,
     ) -> BoxFuture<'a, Result<HttpFetchResult, FeedError>> {
         Box::pin(async move {
-            // Re-run primary cleanly preserving exact 200 vs 304 validator semantics
             match self.fetch_primary_exact(&req, &cancel).await {
                 Ok(res) => Ok(res),
                 Err(PrimaryOutcome::Fatal(err)) => Err(err),
@@ -444,7 +447,7 @@ impl HttpClient for ReqwestHttpClient {
                 _ = cancel.cancelled() => return Err(FeedError::Cancelled),
                 res = builder.send() => res,
             }
-            .map_err(|e| FeedError::fetch(url, e.to_string(), e.status().map(|s| s.as_u16())))?;
+            .map_err(|e| FeedError::fetch(url, describe_reqwest_error(e), None))?;
 
             let status = response.status().as_u16();
             if !response.status().is_success() {

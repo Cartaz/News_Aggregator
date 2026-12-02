@@ -1,12 +1,10 @@
-//! Comprehensive domain parity tests ported from Python `tests/test_core/`,
-//! `tests/test_config/`, and `tests/test_ui/test_models.py`.
+//! Domain tests: identity, parsing, discovery, settings, serialization and view models.
 
 use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
 
 use na_core::constants::FeedDefaults;
-use na_core::error::ConfigError;
 use na_core::feed_discovery::{
     candidate_feed_urls, is_feed_url, looks_like_cloudflare_challenge, looks_like_html,
     looks_like_xml,
@@ -70,12 +68,12 @@ fn sample_rss_bytes(now: Timestamp) -> Vec<u8> {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Item identity & golden SHA-1 parity with real Python feeds.json
+// 1. Item identity & golden SHA-1 ids
 // ---------------------------------------------------------------------------
 
 #[test]
-fn golden_real_python_ids_match_byte_for_byte() {
-    // Verified directly from user's existing ~/.local/share/news-aggregator/feeds.json
+fn golden_item_ids_match_byte_for_byte() {
+    // Ids already stored by earlier releases must not change.
     let source_id = make_feed_id("https://guru3d.com");
     assert_eq!(source_id, "09905e73c5f0");
 
@@ -275,7 +273,7 @@ fn unread_badge_excludes_expired_articles_over_48h() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn strip_html_and_truncate_parity() {
+fn strip_html_and_truncate() {
     assert_eq!(strip_html("<p>ciao</p>"), "ciao");
     assert_eq!(strip_html("<b>bold</b>"), "bold");
     assert_eq!(strip_html("<p>Testo &amp; altro</p>"), "Testo & altro");
@@ -430,7 +428,7 @@ fn parser_handles_windows_1252_non_utf8_feed() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn discovery_and_sniffing_parity() {
+fn discovery_and_sniffing() {
     let html_rel = br#"<!DOCTYPE html><html><head>
         <link rel="alternate" type="application/rss+xml" href="/feed.xml" title="RSS Feed"/>
     </head><body></body></html>"#;
@@ -520,7 +518,7 @@ fn discovery_and_sniffing_parity() {
 }
 
 #[test]
-fn favicon_discovery_key_and_sniffing_parity() {
+fn favicon_discovery_key_and_sniffing() {
     let html = r#"
         <html><head>
           <link rel="icon" type="image/png" href="/favicon-32.png" sizes="32x32">
@@ -528,13 +526,7 @@ fn favicon_discovery_key_and_sniffing_parity() {
         </head></html>
     "#;
     let links = extract_icon_links(html, "https://example.com/");
-    assert_eq!(
-        links,
-        vec![
-            "https://example.com/brand.svg",
-            "https://example.com/favicon-32.png"
-        ]
-    );
+    assert_eq!(links, vec!["https://example.com/favicon-32.png"]);
 
     let source = FeedSource::new("https://example.com/feed.xml", "Example");
     let origin = origin_for_source(&source).unwrap();
@@ -545,26 +537,14 @@ fn favicon_discovery_key_and_sniffing_parity() {
         icon_cache_key(&origin)
     );
 
+    assert_eq!(icon_extension(b"\x89PNG\r\n\x1a\nxxxx"), Some("png"));
+    assert_eq!(icon_extension(b"\x00\x00\x01\x00abcd"), Some("ico"));
+    assert_eq!(icon_extension(b"RIFF1234WEBP"), Some("webp"));
     assert_eq!(
-        icon_extension(b"\x89PNG\r\n\x1a\nxxxx", "https://x/a", ""),
-        Some(".png")
+        icon_extension(b"<svg xmlns='http://www.w3.org/2000/svg'/>"),
+        None
     );
-    assert_eq!(
-        icon_extension(
-            b"<svg xmlns='http://www.w3.org/2000/svg'/>",
-            "https://x/a",
-            ""
-        ),
-        Some(".svg")
-    );
-    assert_eq!(
-        icon_extension(b"\x00\x00\x01\x00abcd", "https://x/a", ""),
-        Some(".ico")
-    );
-    assert_eq!(
-        icon_extension(b"RIFF1234WEBP", "https://x/a", ""),
-        Some(".webp")
-    );
+    assert_eq!(icon_extension(b"<!DOCTYPE html><html>"), None);
 }
 
 // ---------------------------------------------------------------------------
@@ -587,7 +567,7 @@ fn settings_validation_and_obsolete_keys() {
     // Non-object rejected
     assert!(Settings::from_raw_json(&json!([])).is_err());
 
-    // Strict type checks matching test_audit_regressions.py
+    // Strict type checks
     let invalid_cases: Vec<Value> = vec![
         json!({"notify_new_items": "false"}),
         json!({"window_width": "1280"}),
@@ -603,20 +583,12 @@ fn settings_validation_and_obsolete_keys() {
         json!({"window_width": 9999999999999i64}),
         json!({"refresh_interval_minutes": 9999999999999i64}),
     ];
-    let base = Settings::default();
     for case in invalid_cases {
-        let map = case.as_object().unwrap();
         assert!(
-            base.with_json_changes(map).is_err(),
+            Settings::from_raw_json(&case).is_err(),
             "expected error for {case}"
         );
     }
-
-    // Unknown key in explicit update returns InvalidKey
-    let err = base
-        .with_json_changes(json!({"nonexistent_key": 1}).as_object().unwrap())
-        .unwrap_err();
-    assert!(matches!(err, ConfigError::InvalidKey(_)));
 }
 
 // ---------------------------------------------------------------------------
@@ -689,14 +661,12 @@ fn refresh_state_transitions() {
     let mut st = RefreshState::default();
     st.begin(RefreshScope::All, 3, "");
     assert!(st.active);
-    assert_eq!(st.operation_id, 1);
     st.feed_started("a");
     st.feed_started("b");
     st.progress(1, Some(3));
     st.feed_finished("a");
-    let snap = st.snapshot();
-    assert_eq!(snap.feeds, vec!["b"]);
-    assert_eq!(snap.current, 1);
+    assert!(st.active_feed_ids.iter().eq(["b"]));
+    assert_eq!(st.current, 1);
     st.finish();
     assert!(!st.active);
     assert_eq!(st.current, 3);

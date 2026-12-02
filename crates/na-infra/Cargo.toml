@@ -8,6 +8,7 @@ description = "Infrastructure layer for News Aggregator (XDG persistence, HTTP/W
 [dependencies]
 ab_glyph.workspace = true
 futures-util.workspace = true
+image.workspace = true
 jiff.workspace = true
 ksni.workspace = true
 na-core.workspace = true
