@@ -2,6 +2,7 @@
 name = "na-core"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Pure domain logic for News Aggregator (zero UI/OS/network dependencies)"
 

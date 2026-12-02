@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Idempotent installer for News Aggregator (Rust native v2.0.0).
+# Idempotent installer for News Aggregator.
 
 set -Eeuo pipefail
 
@@ -13,10 +13,11 @@ if ! command -v cargo >/dev/null 2>&1; then
     exit 1
 fi
 
-echo "=== Installazione News Aggregator (Rust v2.0.0) ==="
+echo "=== Installazione News Aggregator ==="
 echo "[1/4] Compilazione release ottimizzata..."
 cargo build --release --locked
 
+TARGET_DIR="${CARGO_TARGET_DIR:-${SCRIPT_DIR}/target}"
 INSTALL_DIR="${INSTALL_DIR:-${HOME}/Programmi/news_aggregator}"
 BIN_DIR="${HOME}/.local/bin"
 APP_DIR="${HOME}/.local/share/applications"
@@ -24,7 +25,7 @@ ICON_DIR="${HOME}/.local/share/icons/hicolor/scalable/apps"
 
 echo "[2/4] Installazione binario in ${INSTALL_DIR}..."
 mkdir -p "${INSTALL_DIR}" "${BIN_DIR}" "${APP_DIR}" "${ICON_DIR}"
-install -m 755 "${SCRIPT_DIR}/target/release/news-aggregator" "${INSTALL_DIR}/news-aggregator"
+install -m 755 "${TARGET_DIR}/release/news-aggregator" "${INSTALL_DIR}/news-aggregator"
 install -m 644 "${SCRIPT_DIR}/assets/icons/news-aggregator.svg" "${ICON_DIR}/news-aggregator.svg"
 
 cat > "${BIN_DIR}/news-aggregator" <<EOF
@@ -44,7 +45,7 @@ Name[en]=News Aggregator
 Comment=Aggregatore di feed RSS/Atom in formato solo testo
 Comment[it]=Aggregatore di feed RSS/Atom in formato solo testo
 Comment[en]=Text-only RSS/Atom feed aggregator
-Exec=${INSTALL_DIR}/news-aggregator
+Exec="${INSTALL_DIR}/news-aggregator"
 Icon=news-aggregator
 Terminal=false
 Categories=Network;News;
