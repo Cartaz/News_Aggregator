@@ -4,6 +4,7 @@
 use jiff::Timestamp;
 use url::Url;
 
+use crate::constants::UIConstraints;
 use crate::models::FeedItem;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -128,5 +129,5 @@ pub fn previous_article_to_mark_read<'a>(
 
 /// Responsive viewport text scale.
 pub fn viewport_text_scale(window_width: f32) -> f32 {
-    (1.0 + (window_width - 1280.0) / 4000.0).clamp(0.94, 1.16)
+    (1.0 + (window_width - 1280.0) / 4000.0).clamp(0.94, UIConstraints::MAX_VIEWPORT_TEXT_SCALE)
 }

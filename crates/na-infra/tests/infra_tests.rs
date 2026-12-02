@@ -499,6 +499,136 @@ async fn feed_manager_stale_refresh_rejected_after_remove_and_readd() {
 }
 
 #[tokio::test]
+async fn second_choice_feed_is_used_only_while_the_main_one_is_broken() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("feeds.json");
+    let now = Timestamp::now();
+    let main_works = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let second_is_feed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let works = Arc::clone(&main_works);
+    let second_works = Arc::clone(&second_is_feed);
+    let mock = MockHttp::with_feed_handler(Box::new(move |req, _| {
+        let page = b"<!DOCTYPE html><html><head>\
+            <link rel=\"alternate\" type=\"application/rss+xml\" href=\"/main\">\
+            <link rel=\"alternate\" type=\"application/rss+xml\" href=\"/second\"></head></html>";
+        let feed = |title| rss_with_items(title, &[("a", "https://e.example/a", now)]);
+        let url = req.url.to_string();
+        let result = match url.as_str() {
+            "https://e.example" => ok_http(page.to_vec(), &url, "", ""),
+            "https://e.example/main" if works.load(std::sync::atomic::Ordering::Relaxed) => {
+                ok_http(feed("Main"), &url, "\"m\"", "")
+            }
+            "https://e.example/second" if second_works.load(std::sync::atomic::Ordering::Relaxed) => {
+                ok_http(feed("Second"), &url, "\"s\"", "")
+            }
+            "https://e.example/second" => {
+                ok_http(b"<!DOCTYPE html><link rel=\"alternate\" type=\"application/rss+xml\" href=\"/comments\">".to_vec(), &url, "", "")
+            }
+            "https://e.example/comments" => ok_http(feed("Comments"), &url, "", ""),
+            _ => Err(FeedError::fetch(url, "HTTP 500", Some(500))),
+        };
+        Box::pin(async move { result })
+    }));
+    let mgr = FeedManager::new(path.clone(), mock.clone());
+    let id = mgr.add("https://e.example", "E").unwrap().id();
+    let refresh = |minutes: i64| {
+        mgr.refresh_at(
+            &id,
+            CancellationToken::new(),
+            now + SignedDuration::from_mins(minutes),
+        )
+    };
+
+    refresh(0).await.unwrap();
+    assert_eq!(mock.feed_calls().len(), 3);
+    // For an hour the second feed is asked directly, with its validators…
+    refresh(1).await.unwrap();
+    refresh(59).await.unwrap();
+    let calls = mock.feed_calls();
+    assert_eq!(calls.len(), 5);
+    assert_eq!(calls[4].0, "https://e.example/second");
+    assert_eq!(calls[4].1, "\"s\"");
+    // …but it is never saved as the address of the feed.
+    mgr.flush().unwrap();
+    assert_eq!(mgr.get(&id).unwrap().resolved_feed_url, "");
+    assert_eq!(mgr.get(&id).unwrap().http_etag, "");
+
+    // A refresh asked for this feed alone does not wait.
+    mgr.retry_main_feed(&id);
+    refresh(59).await.unwrap();
+    assert_eq!(mock.feed_calls().len(), 8);
+
+    // A broken second feed sends us back to the main one at once, and its own
+    // links are never followed.
+    main_works.store(true, std::sync::atomic::Ordering::Relaxed);
+    second_is_feed.store(false, std::sync::atomic::Ordering::Relaxed);
+    refresh(59).await.unwrap();
+    let source = mgr.get(&id).unwrap();
+    assert_eq!(source.resolved_feed_url, "https://e.example/main");
+    assert_eq!(source.http_etag, "\"m\"");
+}
+
+#[tokio::test]
+async fn unreachable_second_choice_feed_does_not_hide_the_main_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = Timestamp::now();
+    // 0: only the second feed works; 1: it answers 429; 2: only the main one works.
+    let phase = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let current = Arc::clone(&phase);
+    let mock = MockHttp::with_feed_handler(Box::new(move |req, _| {
+        let url = req.url.to_string();
+        let phase = current.load(std::sync::atomic::Ordering::Relaxed);
+        let feed = || rss_with_items("F", &[("a", "https://e.example/a", now)]);
+        let result = match url.as_str() {
+            "https://e.example" => ok_http(
+                b"<!DOCTYPE html><html><head>\
+                <link rel=\"alternate\" type=\"application/rss+xml\" href=\"/main\">\
+                <link rel=\"alternate\" type=\"application/rss+xml\" href=\"https://o.example/x\">\
+                </head></html>"
+                    .to_vec(),
+                &url,
+                "",
+                "",
+            ),
+            "https://e.example/main" if phase == 2 => ok_http(feed(), &url, "", ""),
+            "https://o.example/x" if phase == 0 => ok_http(feed(), &url, "", ""),
+            "https://o.example/x" if phase == 1 => {
+                Err(FeedError::fetch(url, "HTTP 429", Some(429)))
+            }
+            "https://o.example/x" => Err(FeedError::fetch(url, "host irraggiungibile", None)),
+            _ => Err(FeedError::fetch(url, "HTTP 500", Some(500))),
+        };
+        Box::pin(async move { result })
+    }));
+    let mgr = FeedManager::new(dir.path().join("feeds.json"), mock.clone());
+    let id = mgr.add("https://e.example", "E").unwrap().id();
+    mgr.refresh_at(&id, CancellationToken::new(), now)
+        .await
+        .unwrap();
+    assert_eq!(mgr.get(&id).unwrap().resolved_feed_url, "");
+
+    // A rate limit gets no further request, and the next refresh starts over.
+    let calls = mock.feed_calls().len();
+    phase.store(1, std::sync::atomic::Ordering::Relaxed);
+    let token = CancellationToken::new;
+    assert!(mgr.refresh_at(&id, token(), now).await.is_err());
+    assert_eq!(mock.feed_calls().len(), calls + 1);
+    phase.store(0, std::sync::atomic::Ordering::Relaxed);
+    mgr.refresh_at(&id, token(), now).await.unwrap();
+    assert_eq!(mock.feed_calls().len(), calls + 4);
+
+    phase.store(2, std::sync::atomic::Ordering::Relaxed);
+    let later = now + SignedDuration::from_mins(5);
+    mgr.refresh_at(&id, CancellationToken::new(), later)
+        .await
+        .unwrap();
+    assert_eq!(
+        mgr.get(&id).unwrap().resolved_feed_url,
+        "https://e.example/main"
+    );
+}
+
+#[tokio::test]
 async fn feed_manager_refresh_all_pre_cancelled_does_zero_network() {
     let dir = tempfile::tempdir().unwrap();
     let paths = AppPaths::in_root(dir.path());
