@@ -6,6 +6,7 @@ license.workspace = true
 description = "Pure domain logic for News Aggregator (zero UI/OS/network dependencies)"
 
 [dependencies]
+chrono.workspace = true
 encoding_rs.workspace = true
 feed-rs.workspace = true
 html-escape.workspace = true

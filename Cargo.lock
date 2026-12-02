@@ -2425,6 +2425,7 @@ checksum = "13d2233c9842d08cfe13f9eac96e207ca6a2ea10b80259ebe8ad0268be27d2af"
 name = "na-core"
 version = "2.0.0"
 dependencies = [
+ "chrono",
  "encoding_rs",
  "feed-rs",
  "html-escape",

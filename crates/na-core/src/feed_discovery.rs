@@ -1,5 +1,6 @@
 //! Feed URL auto-discovery rules, XML/HTML/Cloudflare sniffing, and site overrides.
 
+use encoding_rs::Encoding;
 use url::Url;
 
 const STANDARD_ROOT_PATHS: &[&str] = &[
@@ -74,12 +75,13 @@ pub fn looks_like_xml(content: &[u8]) -> bool {
     if content.is_empty() {
         return false;
     }
-    let slice = &content[..content.len().min(500)];
-    let start = slice
-        .iter()
-        .position(|b| !b.is_ascii_whitespace())
-        .unwrap_or(slice.len());
-    let head = &slice[start..];
+    // Decode UTF-16 and strip any BOM so the markers below can match.
+    let slice = &content[..content.len().min(1000)];
+    let decoded = match Encoding::for_bom(slice) {
+        Some((encoding, bom_len)) => encoding.decode(&slice[bom_len..]).0,
+        None => String::from_utf8_lossy(slice),
+    };
+    let head = decoded.trim_start().as_bytes();
     if head.starts_with(b"<?xml") {
         return true;
     }
@@ -114,7 +116,8 @@ pub fn is_feed_url(url: &str) -> bool {
 }
 
 pub fn looks_like_cloudflare_challenge(content: &[u8]) -> bool {
-    if content.is_empty() {
+    // An article or feed titled "Just a moment" is not a challenge page.
+    if content.is_empty() || looks_like_xml(content) {
         return false;
     }
     let head: Vec<u8> = content[..content.len().min(2048)]

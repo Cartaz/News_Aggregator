@@ -136,7 +136,8 @@ fn tracking_parameters_do_not_change_identity() {
         "",
     );
     assert_eq!(tracked.id, clean.id);
-    assert_eq!(tracked.link, "https://example.com/story?id=9");
+    // The stored link only loses the tracking parameters.
+    assert_eq!(tracked.link, "https://Example.com/story?id=9#top");
 }
 
 #[test]

@@ -5,7 +5,9 @@ use std::collections::{HashMap, HashSet};
 use jiff::{SignedDuration, Timestamp};
 
 use crate::constants::FeedDefaults;
-use crate::item_identity::{canonicalize_url, fallback_identity_key, make_feed_id, make_item_id};
+use crate::item_identity::{
+    canonicalize_url, fallback_identity_key, make_feed_id, make_item_id, strip_tracking_params,
+};
 
 /// Single feed article with stable GUID/URL/fallback identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,13 +35,12 @@ impl FeedItem {
     ) -> Self {
         let source_id = source_id.into();
         let title = title.into();
-        let canonical_link = canonicalize_url(link);
-        let id = make_item_id(&source_id, &title, &canonical_link, published, guid);
+        let id = make_item_id(&source_id, &title, link, published, guid);
         Self {
             id,
             source_id,
             title,
-            link: canonical_link,
+            link: strip_tracking_params(link),
             summary: summary.into(),
             published,
             author: author.into(),
@@ -141,11 +142,13 @@ impl FeedSource {
                     }
                 })
                 .or_else(|| {
-                    if !canonical_link.is_empty() {
-                        previous_by_link.get(&canonical_link).copied()
-                    } else {
-                        None
-                    }
+                    // Two different GUIDs are two different articles even when they
+                    // share a link (changelogs, status pages): the link only migrates
+                    // articles that gained or lost their GUID.
+                    previous_by_link
+                        .get(&canonical_link)
+                        .copied()
+                        .filter(|old| item.guid.is_empty() || old.guid.is_empty())
                 })
                 .or_else(|| {
                     if item.guid.is_empty() && canonical_link.is_empty() {
