@@ -82,9 +82,7 @@ impl Settings {
                 "max_items_per_feed deve essere tra 1 e 500".to_string(),
             ));
         }
-        if !(UIConstraints::FONT_SCALE_MIN..=UIConstraints::FONT_SCALE_MAX)
-            .contains(&self.font_scale_factor)
-        {
+        if !(0.5..=2.0).contains(&self.font_scale_factor) {
             return Err(ConfigError::Validation(
                 "font_scale_factor deve essere tra 0.5 e 2.0".to_string(),
             ));

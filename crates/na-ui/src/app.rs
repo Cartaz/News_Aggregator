@@ -1292,8 +1292,8 @@ impl NewsApp {
             Message::SettingsScaleDelta(delta) => {
                 if let Some(ModalState::Settings { scale, .. }) = &mut self.modal {
                     *scale = ((*scale + delta) * 100.0).round() / 100.0;
-                    *scale =
-                        scale.clamp(UIConstraints::FONT_SCALE_MIN, UIConstraints::FONT_SCALE_MAX);
+                    // Narrower than what the file accepts: beyond this rows lose text.
+                    *scale = scale.clamp(0.75, 1.5);
                 }
                 Task::none()
             }

@@ -203,7 +203,7 @@ impl FeedManager {
             Ok(backup) => {
                 warn!("Copia del file feed conservata in {}", backup.display());
                 format!(
-                    "Copia conservata in {}",
+                    "Copia: {}",
                     backup.file_name().unwrap_or_default().to_string_lossy()
                 )
             }

@@ -43,7 +43,4 @@ impl UIConstraints {
 
     pub const SOURCE_LIST_MIN_WIDTH: i32 = 240;
     pub const SOURCE_LIST_MAX_WIDTH: i32 = 480;
-
-    pub const FONT_SCALE_MIN: f64 = 0.5;
-    pub const FONT_SCALE_MAX: f64 = 2.0;
 }
