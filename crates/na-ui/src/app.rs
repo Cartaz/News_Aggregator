@@ -253,6 +253,7 @@ impl NewsApp {
         let http: Arc<dyn na_infra::http::HttpClient> =
             Arc::new(ReqwestHttpClient::new().unwrap_or_else(|e| {
                 error!("Errore inizializzazione client HTTP: {e}");
+                eprintln!("Errore inizializzazione client HTTP: {e}");
                 std::process::exit(1);
             }));
         let feed_mgr = FeedManager::new(paths.feeds_file.clone(), Arc::clone(&http));
@@ -365,13 +366,12 @@ impl NewsApp {
         let (id, open_task) = window::open(Self::window_settings(&self.settings));
         self.main_window = Some(id);
         self.window_ready = false;
+        // A drag begun in the previous window never receives its release.
+        self.sidebar_dragging = false;
+        self.sidebar_drag_anchor_x = None;
         // The new window's list starts from the top.
         self.article_scroll_y = 0.0;
-        let toast_task = match self.startup_problem.take() {
-            Some(problem) => self.show_toast("Dati feed danneggiati", problem, true),
-            None => Task::none(),
-        };
-        Task::batch([open_task.map(Message::WindowOpened), toast_task])
+        open_task.map(Message::WindowOpened)
     }
 
     fn close_window(&mut self, id: window::Id) -> Task<Message> {
@@ -646,6 +646,16 @@ impl NewsApp {
         message: impl Into<String>,
         is_error: bool,
     ) -> Task<Message> {
+        self.show_toast_for(Duration::from_millis(3600), title, message, is_error)
+    }
+
+    fn show_toast_for(
+        &mut self,
+        duration: Duration,
+        title: impl Into<String>,
+        message: impl Into<String>,
+        is_error: bool,
+    ) -> Task<Message> {
         self.toast_gen += 1;
         let gen_id = self.toast_gen;
         self.toast = Some(ToastState {
@@ -656,7 +666,7 @@ impl NewsApp {
         });
         Task::perform(
             async move {
-                tokio::time::sleep(Duration::from_millis(3600)).await;
+                tokio::time::sleep(duration).await;
                 gen_id
             },
             Message::ToastExpired,
@@ -746,6 +756,14 @@ impl NewsApp {
             Message::WindowOpened(id) => {
                 if self.main_window == Some(id) {
                     self.window_ready = true;
+                    if let Some(problem) = self.startup_problem.take() {
+                        return self.show_toast_for(
+                            Duration::from_secs(15),
+                            "Problema con i dati dei feed",
+                            problem,
+                            true,
+                        );
+                    }
                 }
                 Task::none()
             }
@@ -3133,7 +3151,9 @@ mod tests {
         let paths = AppPaths::in_root(dir.path());
         paths.ensure_user_dirs().unwrap();
         std::fs::write(&paths.feeds_file, "{").unwrap();
-        let app = app_in(&dir, false);
+        let mut app = app_in(&dir, false);
+        let window = app.main_window.unwrap();
+        let _ = app.update(Message::WindowOpened(window));
         assert!(app.toast.unwrap().is_error);
     }
 

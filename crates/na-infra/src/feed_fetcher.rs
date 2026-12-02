@@ -183,7 +183,8 @@ async fn try_candidates(
             Err(err) if err.stops_discovery() => return Err(err),
             Err(err) => {
                 debug!("Candidato {candidate} non utilizzabile: {err}");
-                if err.is_transient() {
+                // An oversized document does not shrink back.
+                if err.is_transient() && !matches!(err, FeedError::TooLarge { .. }) {
                     temporary_failure.get_or_insert(err);
                 }
             }

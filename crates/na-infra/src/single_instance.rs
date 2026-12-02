@@ -44,12 +44,14 @@ pub fn claim(data_dir: &Path) -> InstanceClaim {
         }
     };
     // With the lock held, any leftover socket belongs to a dead process.
-    let path = socket_path(data_dir);
-    let _ = std::fs::remove_file(&path);
-    let socket = UnixDatagram::bind(&path)
-        .and_then(|socket| socket.set_nonblocking(true).map(|()| socket))
-        .map_err(|err| warn!("Richieste di altre istanze non disponibili: {err}"))
-        .ok();
+    let socket = lock.as_ref().and_then(|_| {
+        let path = socket_path(data_dir);
+        let _ = std::fs::remove_file(&path);
+        UnixDatagram::bind(&path)
+            .and_then(|socket| socket.set_nonblocking(true).map(|()| socket))
+            .map_err(|err| warn!("Richieste di altre istanze non disponibili: {err}"))
+            .ok()
+    });
     InstanceClaim::Primary(InstanceGuard {
         _lock: lock,
         socket,
@@ -59,6 +61,8 @@ pub fn claim(data_dir: &Path) -> InstanceClaim {
 /// Ask the running instance to show its window.
 pub fn request_show(data_dir: &Path) -> io::Result<()> {
     let socket = UnixDatagram::unbound()?;
+    // A frozen instance with a full queue must not freeze this one too.
+    socket.set_nonblocking(true)?;
     socket.send_to(SHOW_REQUEST, socket_path(data_dir))?;
     Ok(())
 }

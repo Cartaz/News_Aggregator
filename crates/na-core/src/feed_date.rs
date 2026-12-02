@@ -29,6 +29,14 @@ pub fn parse_feed_date(raw: &str) -> Option<Timestamp> {
         .filter(|t| !t.is_empty())
         .flat_map(|token| match token.split_once('T') {
             Some((date, clock)) if parse_iso_date(date).is_some() => vec![date, clock],
+            // "30-Nov-2026"
+            _ if token.starts_with(|c: char| c.is_ascii_digit())
+                && token.contains(|c: char| c.is_ascii_alphabetic())
+                && token.matches('-').count() == 2
+                && !token.contains(':') =>
+            {
+                token.split('-').collect()
+            }
             _ => vec![token],
         });
     for (index, token) in tokens.enumerate() {
@@ -80,7 +88,7 @@ pub fn parse_feed_date(raw: &str) -> Option<Timestamp> {
 }
 
 fn parse_iso_date(token: &str) -> Option<civil::Date> {
-    token.parse().ok()
+    token.replace('/', "-").parse().ok()
 }
 
 fn parse_time(token: &str) -> Option<(i8, i8, i8)> {
@@ -234,6 +242,8 @@ mod tests {
         );
         check("30 Nov 2026, 10:00:00 UTC+2", "2026-11-30T08:00:00Z");
         check("30 Nov 2026, 10:00:00 -5", "2026-11-30T15:00:00Z");
+        check("Mon, 30-Nov-2026 10:00:00 GMT", "2026-11-30T10:00:00Z");
+        check("2026/11/30 10:00:00", "2026-11-30T10:00:00Z");
         check("2026-11-30T10:00:00+1:00", "2026-11-30T09:00:00Z");
         check("Mon, 30 Nov 2026 10:00:00AEST", "2026-11-30T10:00:00Z");
     }

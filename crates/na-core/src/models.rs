@@ -172,14 +172,18 @@ impl FeedSource {
                     // Different GUIDs on a shared link (changelogs, status pages) are
                     // different articles. The same article gained, lost or changed its
                     // GUID only if nothing else tells the two apart.
+                    // Earlier releases dropped fragments and spaced titles differently.
                     let unshared = link_uses.get(&canonical_link) == Some(&(1, 1));
+                    let letters = |text: &str| text.split_whitespace().collect::<String>();
                     previous_by_link
                         .get(&canonical_link)
                         .copied()
                         .filter(|old| {
                             item.guid.is_empty()
                                 || old.guid.is_empty()
-                                || (unshared && old.link == item.link && old.title == item.title)
+                                || (unshared
+                                    && (!old.link.contains('#') || old.link == item.link)
+                                    && letters(&old.title) == letters(&item.title))
                         })
                 })
                 .or_else(|| {

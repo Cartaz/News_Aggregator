@@ -284,20 +284,23 @@ fn normalize_namespaces(xml: Cow<'_, [u8]>) -> Cow<'_, [u8]> {
     Cow::Owned(head)
 }
 
-/// True when the document contains an `<item>`/`<entry>` start tag outside
-/// comments and CDATA sections.
+/// True when the document contains an `<item>`/`<entry>` start tag, prefixed or
+/// not, outside comments and CDATA sections.
 fn contains_entries(xml: &[u8]) -> bool {
     let mut i = 0usize;
     while let Some(pos) = xml[i..].iter().position(|&b| b == b'<') {
         let start = i + pos;
         let rest = &xml[start..];
-        let is_entry = [&b"<item"[..], b"<entry"].into_iter().any(|tag| {
-            rest.starts_with(tag)
-                && rest
-                    .get(tag.len())
-                    .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>')
-        });
-        if is_entry {
+        let name_len = rest[1..]
+            .iter()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'-' | b'_' | b'.'))
+            .count();
+        let name = &rest[1..1 + name_len];
+        let local = name.rsplit(|b| *b == b':').next().unwrap_or(name);
+        let opens = rest
+            .get(1 + name_len)
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>');
+        if opens && matches!(local, b"item" | b"entry") {
             return true;
         }
         i = start + 1;

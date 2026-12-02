@@ -310,3 +310,25 @@ fn commented_out_items_do_not_make_an_empty_feed_an_error() {
     );
     assert!(items.is_empty());
 }
+
+#[test]
+fn guid_change_matches_links_and_titles_stored_by_earlier_releases() {
+    let item = |title: &str, link: &str, guid: &str| {
+        FeedItem::from_raw("s", title, link, "", now(), "", guid)
+    };
+    for stored in ["/a", "https://ex.com/a"] {
+        let mut source = FeedSource::new("https://ex.com/feed.xml", "f");
+        source.items = vec![item("H ello", stored, "g1")];
+        source.items[0].read = true;
+        let new = item("Hello", "https://ex.com/a#top", "g2");
+        assert!(source.replace_items([new], now()).is_empty(), "{stored}");
+        assert!(source.items[0].read);
+    }
+}
+
+#[test]
+fn prefixed_entries_in_an_unknown_namespace_are_an_error() {
+    let xml = "<a:feed xmlns:a=\"http://purl.org/atom/ns#\"><a:title>t</a:title>\
+               <a:entry><a:id>1</a:id></a:entry></a:feed>";
+    assert!(parse_feed_bytes(xml.as_bytes(), "src", "https://ex.com/f", now()).is_err());
+}

@@ -16,7 +16,7 @@ use reqwest::header::{
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
-use tracing::debug;
+use tracing::{debug, warn};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -67,18 +67,27 @@ impl ReqwestHttpClient {
     pub fn new() -> Result<Self, FeedError> {
         // reqwest uses the process-wide provider; an earlier client may have set it.
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let client = reqwest::Client::builder()
-            .pool_max_idle_per_host(4)
-            .pool_idle_timeout(Duration::from_secs(30))
-            .connect_timeout(Duration::from_secs(8))
-            .redirect(reqwest::redirect::Policy::limited(10))
-            .user_agent(FeedDefaults::USER_AGENT)
+        let client = Self::builder()
             .build()
+            .or_else(|err| {
+                // Without system certificates saved articles must stay readable.
+                warn!("Certificati di sistema non disponibili, HTTPS non funzionerà: {err}");
+                Self::builder().tls_certs_only([]).build()
+            })
             .map_err(|e| {
                 FeedError::Generic(format!("Impossibile inizializzare client HTTP: {e}"))
             })?;
 
         Ok(Self { client })
+    }
+
+    fn builder() -> reqwest::ClientBuilder {
+        reqwest::Client::builder()
+            .pool_max_idle_per_host(4)
+            .pool_idle_timeout(Duration::from_secs(30))
+            .connect_timeout(Duration::from_secs(8))
+            .redirect(reqwest::redirect::Policy::limited(10))
+            .user_agent(FeedDefaults::USER_AGENT)
     }
 
     async fn fetch_with_curl_fallback(
@@ -175,12 +184,9 @@ impl ReqwestHttpClient {
             debug!("Fallback {binary} fallito per {} ({exit})", req.url);
             return Err(blocked);
         }
-        let mut effective_url = String::new();
-        let _ = stderr.read_to_string(&mut effective_url).await;
-        let final_url = match effective_url.trim() {
-            "" => req.url.to_string(),
-            url => url.to_string(),
-        };
+        let mut notes = String::new();
+        let _ = stderr.read_to_string(&mut notes).await;
+        let final_url = effective_url(&notes).unwrap_or_else(|| req.url.to_string());
 
         let (status, headers, body) = parse_curl_http_response(&raw).ok_or_else(|| {
             FeedError::fetch(req.url, "risposta HTTP non valida", blocked.status_code())
@@ -290,6 +296,14 @@ fn is_tls_failure(cause: &str) -> bool {
     ["certificate", "handshake", "tls", "ssl", "fatal alert"]
         .iter()
         .any(|marker| lower.contains(marker))
+}
+
+/// The URL curl ended at: the last line of stderr, after any warning of the
+/// shell wrappers shipped with curl-impersonate.
+fn effective_url(stderr: &str) -> Option<String> {
+    let line = stderr.lines().last()?.trim();
+    let url = url::Url::parse(line).ok()?;
+    matches!(url.scheme(), "http" | "https").then(|| line.to_string())
 }
 
 fn too_large(url: &str, max_bytes: usize) -> FeedError {
@@ -583,5 +597,20 @@ impl ReqwestHttpClient {
             final_url,
             content_type,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::effective_url;
+
+    #[test]
+    fn effective_url_ignores_other_text_on_stderr() {
+        let url = "https://example.com/feed";
+        assert_eq!(effective_url(url).as_deref(), Some(url));
+        let noisy = format!("/bin/bash: warning: setlocale: LC_ALL\n{url}");
+        assert_eq!(effective_url(&noisy).as_deref(), Some(url));
+        assert_eq!(effective_url("bash: warning"), None);
+        assert_eq!(effective_url(""), None);
     }
 }
