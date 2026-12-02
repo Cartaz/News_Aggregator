@@ -15,6 +15,7 @@ ksni.workspace = true
 na-core.workspace = true
 reqwest.workspace = true
 resvg.workspace = true
+rustls.workspace = true
 serde_json.workspace = true
 suite-dbus.workspace = true
 suite-platform.workspace = true

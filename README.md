@@ -9,7 +9,7 @@ Aggregatore desktop **RSS/Atom esclusivamente testuale** per Linux / KDE Plasma 
 - **Istanza unica**: un secondo avvio mostra la finestra già aperta, così due processi non si sovrascrivono i dati.
 - **Identità articoli deterministica (SHA-1)**: priorità `guid` → URL canonico (senza frammenti né parametri di tracking `utm_*`, `fbclid`, `gclid`, `dclid`, `mc_cid`, `mc_eid`) → fallback titolo/data UTC; articoli senza data non risalgono mai in cima (`min(new, old)`).
 - **Persistenza a due velocità**: mutazioni catalogo (`add`/`remove`/`update_feed`) scritte atomicamente prima del commit; refresh e stato letto con debounce `2.0 s`, batching su `refresh_all` e flush obbligatorio su shutdown.
-- **HTTP moderno con fallback WAF pigro**: `reqwest` (`rustls`, `gzip`, `deflate`, `brotli`, connection pooling, conditional `ETag`/`Last-Modified` e HTTP `304`, limite streaming `10 MiB`, cancellazione istantanea via `CancellationToken`) con fallback pigro a `curl` solo su `403`/`503`, challenge Cloudflare o errori TLS. I certificati sono verificati contro le radici incluse nel binario (il fallback `curl` usa quelle di sistema).
+- **HTTP moderno con fallback WAF pigro**: `reqwest` (`rustls`, `gzip`, `deflate`, `brotli`, connection pooling, conditional `ETag`/`Last-Modified` e HTTP `304`, limite streaming `10 MiB`, cancellazione istantanea via `CancellationToken`) con fallback pigro a `curl` solo su `403`/`503`, challenge Cloudflare o errori TLS. I certificati sono verificati contro le radici di sistema.
 - **Auto-discovery feed & favicon monocromatiche**: `<link rel="alternate">`, fallback `<a>` stesso sito, percorsi root standard, override Bloomberg / The Economist, cache favicon solo raster (`png`, `ico`, `gif`, `jpg`, `webp`, massimo `1024×1024`; niente SVG), sentinella `.miss` (TTL `6 h`) e colorizzazione monocromatica `#FF6600` luminance-preserving.
 - **System Tray StatusNotifierItem & Close-to-Tray**: badge dinamico `64×64` ARGB32 (`0..99+` in `#FF6600` con contorno `#141414`), notifiche desktop D-Bus (`org.freedesktop.Notifications`) e chiusura finestra nel tray con rilascio completo del framebuffer Wayland (**~12.2 MiB PSS**).
 
@@ -64,7 +64,7 @@ Da «Modifica feed» si può escludere una sorgente dagli aggiornamenti (compare
 ## Requisiti
 
 - Compilazione: Rust ≥ 1.89, `pkg-config`, `libxkbcommon`, `wayland` (su Debian/Ubuntu `pkg-config libxkbcommon-dev libwayland-dev`).
-- Esecuzione: sessione Wayland, `xdg-open` per aprire gli articoli, `curl` ≥ 7.63 per il fallback (opzionale), un tray StatusNotifierItem (opzionale).
+- Esecuzione: sessione Wayland, certificati di sistema (`ca-certificates`), `xdg-open` per aprire gli articoli, `curl` ≥ 7.63 per il fallback (opzionale), un tray StatusNotifierItem (opzionale).
 
 ## Compilazione e Installazione
 
