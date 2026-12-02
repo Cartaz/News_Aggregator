@@ -91,6 +91,7 @@ fn main() -> ExitCode {
     if let Err(err) = paths.ensure_user_dirs() {
         eprintln!("Impossibile preparare le cartelle dell'applicazione: {err}");
     }
+    na_infra::diagnostics::init_logging(paths.log_file.clone());
     let instance = match single_instance::claim(&paths.data_dir) {
         Ok(InstanceClaim::Primary(guard)) => guard,
         Ok(InstanceClaim::AlreadyRunning) => {
@@ -107,8 +108,6 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    na_infra::diagnostics::init_logging(paths.log_file.clone());
-
     let outcome = iced::daemon(NewsApp::title, NewsApp::update, NewsApp::view)
         .subscription(NewsApp::subscription)
         .theme(NewsApp::theme)

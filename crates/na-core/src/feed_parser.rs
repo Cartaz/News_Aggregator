@@ -295,7 +295,12 @@ fn contains_entries(xml: &[u8]) -> bool {
 
 /// Pick the article page among an entry's links (`rel` absent or `alternate` first),
 /// falling back to a URL-shaped GUID.
-fn article_link(links: &[feed_rs::model::Link], guid: &str) -> String {
+fn article_link(links: &[feed_rs::model::Link], guid: &str, feed_url: &str) -> String {
+    // A blank link resolves to the feed itself: it is not an article page.
+    let links: Vec<_> = links
+        .iter()
+        .filter(|l| !matches!(l.href.trim(), href if href.is_empty() || href == feed_url))
+        .collect();
     let rel_of = |link: &feed_rs::model::Link| {
         link.rel
             .as_deref()
@@ -310,7 +315,7 @@ fn article_link(links: &[feed_rs::model::Link], guid: &str) -> String {
             )
         })
     });
-    match preferred.map(|l| l.href.trim()).filter(|h| !h.is_empty()) {
+    match preferred.map(|l| l.href.trim()) {
         Some(href) => href.to_string(),
         None if guid.starts_with("http://") || guid.starts_with("https://") => guid.to_string(),
         None => String::new(),
@@ -388,6 +393,14 @@ pub fn parse_feed_bytes(
         return Ok((feed_title, Vec::new()));
     }
 
+    // Same normalization `feed-rs` applies when it resolves an empty reference.
+    let base = url::Url::parse(url).map_or_else(
+        |_| url.to_string(),
+        |mut base| {
+            base.set_fragment(None);
+            base.to_string()
+        },
+    );
     let mut items = Vec::new();
     let mut seen_ids = HashSet::new();
 
@@ -404,7 +417,7 @@ pub fn parse_feed_bytes(
         };
 
         let guid = entry.id.trim().to_string();
-        let link = article_link(&entry.links, &guid);
+        let link = article_link(&entry.links, &guid, &base);
 
         let stable_dt = entry.published.or(entry.updated);
         if link.is_empty() && guid.is_empty() && stable_dt.is_none() {

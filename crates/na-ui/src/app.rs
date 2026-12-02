@@ -105,6 +105,7 @@ struct ToastState {
 
 #[derive(Debug, Clone)]
 pub enum Message {
+    WindowOpened(window::Id),
     WindowResized(window::Id, Size),
     CloseRequested(window::Id),
     GeometrySettled(u64),
@@ -192,6 +193,8 @@ pub struct NewsApp {
     instance_socket: Arc<Mutex<Option<UnixDatagram>>>,
 
     main_window: Option<window::Id>,
+    /// False while `main_window` is still being created.
+    window_ready: bool,
     window_size: Size,
     geometry_gen: u64,
 
@@ -284,6 +287,7 @@ impl NewsApp {
             instance_socket: Arc::new(Mutex::new(instance.take_socket())),
             _instance: instance,
             main_window: None,
+            window_ready: false,
             window_size,
             geometry_gen: 0,
             sidebar_width,
@@ -360,11 +364,14 @@ impl NewsApp {
     fn open_window(&mut self) -> Task<Message> {
         let (id, open_task) = window::open(Self::window_settings(&self.settings));
         self.main_window = Some(id);
+        self.window_ready = false;
+        // The new window's list starts from the top.
+        self.article_scroll_y = 0.0;
         let toast_task = match self.startup_problem.take() {
             Some(problem) => self.show_toast("Dati feed danneggiati", problem, true),
             None => Task::none(),
         };
-        Task::batch([open_task.discard(), toast_task])
+        Task::batch([open_task.map(Message::WindowOpened), toast_task])
     }
 
     fn close_window(&mut self, id: window::Id) -> Task<Message> {
@@ -736,6 +743,12 @@ impl NewsApp {
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::WindowOpened(id) => {
+                if self.main_window == Some(id) {
+                    self.window_ready = true;
+                }
+                Task::none()
+            }
             Message::WindowResized(id, size) => {
                 if self.main_window == Some(id) && size.width >= 200.0 && size.height >= 200.0 {
                     self.window_size = size;
@@ -784,7 +797,12 @@ impl NewsApp {
                 TrayCommand::ShowWindow => {
                     let sync_task = self.sync_all();
                     let window_task = match self.main_window {
-                        Some(id) => window::gain_focus(id),
+                        Some(_) if !self.window_ready => Task::none(),
+                        // Wayland cannot raise or unminimize an existing window.
+                        Some(id) => {
+                            self.persist_geometry_now();
+                            Task::batch([self.close_window(id), self.open_window()])
+                        }
                         None => self.open_window(),
                     };
                     Task::batch([sync_task, window_task])
@@ -1539,6 +1557,10 @@ impl NewsApp {
                 iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
                     Some(Message::KeyPressed(key, modifiers))
                 }
+                // Always on: a quick click delivers press and release together.
+                iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+                    iced::mouse::Button::Left,
+                )) => Some(Message::SidebarDragEnd),
                 _ => None,
             }),
             Subscription::run(posix_signal_stream),
@@ -1559,9 +1581,6 @@ impl NewsApp {
                 iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
                     Some(Message::SidebarMouseMoved(position.x))
                 }
-                iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
-                    iced::mouse::Button::Left,
-                )) => Some(Message::SidebarDragEnd),
                 _ => None,
             }));
         }
@@ -3077,15 +3096,20 @@ mod tests {
     }
 
     #[test]
-    fn showing_twice_reuses_the_same_window() {
+    fn showing_while_the_window_opens_does_not_open_another() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = app_in(&dir, false);
-        app.main_window = None;
+        let first = app.main_window.unwrap();
         let _ = app.update(Message::TrayCommandReceived(TrayCommand::ShowWindow));
-        let first = app.main_window;
-        assert!(first.is_some());
+        assert_eq!(app.main_window, Some(first));
+
+        // Once open it is replaced, so that it comes to the front on Wayland.
+        let _ = app.update(Message::WindowOpened(first));
+        app.article_scroll_y = 500.0;
         let _ = app.update(Message::TrayCommandReceived(TrayCommand::ShowWindow));
-        assert_eq!(app.main_window, first);
+        assert!(app.main_window.is_some_and(|id| id != first));
+        assert!(!app.window_ready);
+        assert_eq!(app.article_scroll_y, 0.0);
     }
 
     #[test]

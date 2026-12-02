@@ -1,16 +1,17 @@
 //! Single-instance guard: two processes would overwrite each other's `feeds.json`.
 
+use std::fs::{File, TryLockError};
+use std::io;
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 
-use suite_platform::{FileLock, PlatformError};
 use tracing::warn;
 
 const SHOW_REQUEST: &[u8] = b"show";
 
 /// Held for the whole process lifetime; dropping it releases the lock.
 pub struct InstanceGuard {
-    _lock: FileLock,
+    _lock: File,
     socket: Option<UnixDatagram>,
 }
 
@@ -25,12 +26,18 @@ fn socket_path(data_dir: &Path) -> PathBuf {
 }
 
 /// Try to become the only instance working on `data_dir`.
-pub fn claim(data_dir: &Path) -> Result<InstanceClaim, PlatformError> {
-    let lock = match FileLock::try_acquire(&data_dir.join("instance.lock")) {
-        Ok(lock) => lock,
-        Err(PlatformError::LockBusy(_)) => return Ok(InstanceClaim::AlreadyRunning),
-        Err(err) => return Err(err),
-    };
+pub fn claim(data_dir: &Path) -> io::Result<InstanceClaim> {
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(data_dir.join("instance.lock"))?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => return Ok(InstanceClaim::AlreadyRunning),
+        // Some network filesystems have no locks: better unguarded than unusable.
+        Err(TryLockError::Error(err)) => warn!("Controllo istanza unica non disponibile: {err}"),
+    }
     // Holding the lock, any leftover socket belongs to a dead process.
     let path = socket_path(data_dir);
     let _ = std::fs::remove_file(&path);
@@ -45,7 +52,7 @@ pub fn claim(data_dir: &Path) -> Result<InstanceClaim, PlatformError> {
 }
 
 /// Ask the running instance to show its window.
-pub fn request_show(data_dir: &Path) -> std::io::Result<()> {
+pub fn request_show(data_dir: &Path) -> io::Result<()> {
     let socket = UnixDatagram::unbound()?;
     socket.send_to(SHOW_REQUEST, socket_path(data_dir))?;
     Ok(())
@@ -59,7 +66,7 @@ impl InstanceGuard {
 }
 
 /// Wait for the next "show window" request.
-pub async fn next_show_request(socket: &tokio::net::UnixDatagram) -> std::io::Result<()> {
+pub async fn next_show_request(socket: &tokio::net::UnixDatagram) -> io::Result<()> {
     let mut buf = [0u8; 16];
     loop {
         let len = socket.recv(&mut buf).await?;

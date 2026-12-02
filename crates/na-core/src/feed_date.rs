@@ -20,18 +20,40 @@ pub fn parse_feed_date(raw: &str) -> Option<Timestamp> {
     let mut month = None;
     let mut year = None;
     let mut time = None;
-    let mut offset = Offset::UTC;
+    let mut offset = None;
+    let mut offset_is_numeric = false;
+    let mut starts_with_mar = false;
 
-    for token in text
+    let tokens = text
         .split(|c: char| c.is_whitespace() || c == ',')
         .filter(|t| !t.is_empty())
-    {
-        if token.contains(':') && !token.starts_with(['+', '-']) && time.is_none() {
-            time = parse_time(token);
+        .flat_map(|token| match token.split_once('T') {
+            Some((date, clock)) if parse_iso_date(date).is_some() => vec![date, clock],
+            _ => vec![token],
+        });
+    for (index, token) in tokens.enumerate() {
+        if token.contains(':') && token.starts_with(|c: char| c.is_ascii_digit()) && time.is_none()
+        {
+            let (clock, suffix) = split_time_suffix(token);
+            time = Some(parse_time(clock)?);
+            if is_meridiem(suffix) {
+                time = to_24_hours(time?, suffix);
+            } else if !suffix.is_empty() {
+                offset = Some(parse_zone(suffix)?);
+                offset_is_numeric = true;
+            }
+        } else if let Some(clock) = time
+            && is_meridiem(token)
+        {
+            time = to_24_hours(clock, token);
         } else if let Some(date) = parse_iso_date(token) {
             (year, month, day) = (Some(date.year()), Some(date.month()), Some(date.day()));
         } else if let Some(zone) = (time.is_some()).then(|| parse_zone(token)).flatten() {
-            offset = zone;
+            // "+0800 CST": the number is exact, the name is ambiguous.
+            if !offset_is_numeric {
+                offset = Some(zone);
+                offset_is_numeric = token.starts_with(['+', '-']);
+            }
         } else if let Ok(number) = token.parse::<i16>() {
             if day.is_none() && (1..=31).contains(&number) {
                 day = Some(number as i8);
@@ -42,15 +64,19 @@ pub fn parse_feed_date(raw: &str) -> Option<Timestamp> {
                     _ => number,
                 });
             }
-        } else if month.is_none() {
-            month = parse_month(token);
+        } else if let Some(number) = parse_month(token) {
+            // "Mar" opening the date may be the Italian/French/Spanish Tuesday.
+            if month.is_none() || starts_with_mar {
+                month = Some(number);
+                starts_with_mar = index == 0 && number == 3;
+            }
         }
     }
 
     let (hour, minute, second) = time.unwrap_or((0, 0, 0));
     civil::DateTime::new(year?, month?, day?, hour, minute, second, 0)
         .ok()
-        .and_then(|dt| offset.to_timestamp(dt).ok())
+        .and_then(|dt| offset.unwrap_or(Offset::UTC).to_timestamp(dt).ok())
 }
 
 fn parse_iso_date(token: &str) -> Option<civil::Date> {
@@ -65,7 +91,31 @@ fn parse_time(token: &str) -> Option<(i8, i8, i8)> {
         Some(raw) => raw.split('.').next()?.parse().ok()?,
         None => 0,
     };
+    // Midnight written as 24 and leap seconds are valid in feeds but not in a civil time.
+    let hour = if hour == 24 { 0 } else { hour };
+    let second: i8 = if second == 60 { 59 } else { second };
     Some((hour, minute, second))
+}
+
+/// Split `10:00:00+0100`, `10:00Z` or `5:00PM` after the clock digits.
+fn split_time_suffix(token: &str) -> (&str, &str) {
+    let end = token
+        .find(|c: char| !c.is_ascii_digit() && !matches!(c, ':' | '.'))
+        .unwrap_or(token.len());
+    token.split_at(end)
+}
+
+fn is_meridiem(token: &str) -> bool {
+    token.eq_ignore_ascii_case("am") || token.eq_ignore_ascii_case("pm")
+}
+
+fn to_24_hours((hour, minute, second): (i8, i8, i8), meridiem: &str) -> Option<(i8, i8, i8)> {
+    if !(0..=12).contains(&hour) {
+        // "17:00 PM" is already on the 24 hour clock.
+        return Some((hour, minute, second));
+    }
+    let afternoon = meridiem.eq_ignore_ascii_case("pm");
+    Some((hour % 12 + if afternoon { 12 } else { 0 }, minute, second))
 }
 
 /// English month names plus the Italian abbreviations that differ from them.
@@ -151,11 +201,30 @@ mod tests {
         check("2026-11-30 10:00:00", "2026-11-30T10:00:00Z");
         check("2026-11-30 10:00:00 +0100", "2026-11-30T09:00:00Z");
         check("2026-11-30", "2026-11-30T00:00:00Z");
+        check("Mar, 24 Nov 2026 10:00:00 +0100", "2026-11-24T09:00:00Z");
+        check("Martedì 5 gennaio 2026", "2026-01-05T00:00:00Z");
+        check("Mar 5, 2026 10:00:00 UTC", "2026-03-05T10:00:00Z");
+        check("mar, 3 mar 2026 10:00:00 GMT", "2026-03-03T10:00:00Z");
+        check("2026-11-30 10:00:00 +0800 CST", "2026-11-30T02:00:00Z");
+        check("Mon, 30 Nov 2026 24:00:00 GMT", "2026-11-30T00:00:00Z");
+        check("Mon, 30 Nov 2026 10:00:60 GMT", "2026-11-30T10:00:59Z");
+        check("2026-11-30T24:00:00Z", "2026-11-30T00:00:00Z");
+        check("Mon, 30 Nov 2026 10:00:00+0100", "2026-11-30T09:00:00Z");
+        check("Mon, 30 Nov 2026 10:00:00Z", "2026-11-30T10:00:00Z");
+        check("Nov 5, 2026 5:00 PM", "2026-11-05T17:00:00Z");
+        check("Nov 5, 2026 12:30am", "2026-11-05T00:30:00Z");
     }
 
     #[test]
     fn rejects_text_without_a_date() {
-        for raw in ["", "domani", "10:00:00", "Nov 2026", "45 Nov 2026"] {
+        for raw in [
+            "",
+            "domani",
+            "10:00:00",
+            "Nov 2026",
+            "45 Nov 2026",
+            "30 Nov 2026 10:xx",
+        ] {
             assert_eq!(parse_feed_date(raw), None, "{raw}");
         }
     }

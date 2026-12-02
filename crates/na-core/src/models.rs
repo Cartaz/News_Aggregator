@@ -102,6 +102,15 @@ impl FeedSource {
     where
         I: IntoIterator<Item = FeedItem>,
     {
+        let new_items: Vec<FeedItem> = new_items.into_iter().collect();
+        let mut link_uses: HashMap<String, (usize, usize)> = HashMap::new();
+        for item in &self.items {
+            link_uses.entry(canonicalize_url(&item.link)).or_default().0 += 1;
+        }
+        for item in &new_items {
+            link_uses.entry(canonicalize_url(&item.link)).or_default().1 += 1;
+        }
+
         let mut previous_by_id: HashMap<&str, &FeedItem> = HashMap::new();
         let mut previous_by_guid: HashMap<&str, &FeedItem> = HashMap::new();
         let mut previous_by_link: HashMap<String, &FeedItem> = HashMap::new();
@@ -142,13 +151,14 @@ impl FeedSource {
                     }
                 })
                 .or_else(|| {
-                    // Two different GUIDs are two different articles even when they
-                    // share a link (changelogs, status pages): the link only migrates
-                    // articles that gained or lost their GUID.
+                    // Different GUIDs on a link shared by several articles (changelogs,
+                    // status pages) are different articles; on a link of its own the
+                    // article only changed, gained or lost its GUID.
+                    let unique = link_uses.get(&canonical_link) == Some(&(1, 1));
                     previous_by_link
                         .get(&canonical_link)
                         .copied()
-                        .filter(|old| item.guid.is_empty() || old.guid.is_empty())
+                        .filter(|old| unique || item.guid.is_empty() || old.guid.is_empty())
                 })
                 .or_else(|| {
                     if item.guid.is_empty() && canonical_link.is_empty() {

@@ -247,3 +247,22 @@ fn new_guid_on_a_shared_link_is_a_new_unread_article() {
     );
     assert!(source.items[1].read);
 }
+
+#[test]
+fn changed_guid_on_an_unshared_link_keeps_the_read_state() {
+    let item = |guid: &str| FeedItem::from_raw("s", "t", "https://ex.com/a", "", now(), "", guid);
+    let mut source = FeedSource::new("https://f", "f");
+    source.replace_items([item("http://ex.com/a")], now());
+    let id = source.items[0].id.clone();
+    source.mark_read(&id);
+    let brand_new = source.replace_items([item("https://ex.com/a")], now());
+    assert!(brand_new.is_empty());
+    assert!(source.items[0].read);
+}
+
+#[test]
+fn blank_links_do_not_point_to_the_feed() {
+    let item = rss_item("<title>t</title><link>  </link><guid>https://a.b/c</guid>");
+    assert_eq!(item.link, "https://a.b/c");
+    assert_eq!(atom_entry(r#"<link href=""/>"#).link, "");
+}
