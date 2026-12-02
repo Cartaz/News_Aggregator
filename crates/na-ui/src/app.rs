@@ -215,6 +215,8 @@ pub struct NewsApp {
     detail_scroll_id: scrollable::Id,
     article_scroll_y: f32,
     article_viewport_h: f32,
+    /// Row at the top of the list while the window is being resized.
+    resize_anchor_row: Option<f32>,
     selected_article_id: Option<String>,
     selected_article: Option<FeedItem>,
     selected_article_source: String,
@@ -307,6 +309,7 @@ impl NewsApp {
             detail_scroll_id: scrollable::Id::unique(),
             article_scroll_y: 0.0,
             article_viewport_h: 650.0,
+            resize_anchor_row: None,
             selected_article_id: None,
             selected_article: None,
             selected_article_source: String::new(),
@@ -373,6 +376,7 @@ impl NewsApp {
         self.sidebar_drag_anchor_x = None;
         // The new window's list starts from the top.
         self.article_scroll_y = 0.0;
+        self.resize_anchor_row = None;
         open_task.map(Message::WindowOpened)
     }
 
@@ -416,7 +420,7 @@ impl NewsApp {
 
     /// The three inspector buttons must keep their labels on one line.
     fn inspector_min_width(fs: f32) -> f32 {
-        (132.0 * fs + 80.0).round()
+        13.5 * scaled_px(10.0, fs) + 80.0
     }
 
     fn sidebar_min_width(&self) -> f32 {
@@ -429,11 +433,15 @@ impl NewsApp {
     fn resized_sidebar(&self, chosen: f32, delta: f32) -> f32 {
         let min = self.sidebar_min_width();
         let shown = chosen.max(min) + delta;
-        let width = if shown > min { shown } else { chosen.min(min) };
-        width.clamp(
-            UIConstraints::SOURCE_LIST_MIN_WIDTH as f32,
-            UIConstraints::SOURCE_LIST_MAX_WIDTH as f32,
-        )
+        let narrowest = UIConstraints::SOURCE_LIST_MIN_WIDTH as f32;
+        let width = if shown > min {
+            shown
+        } else if delta < 0.0 {
+            narrowest
+        } else {
+            chosen
+        };
+        width.clamp(narrowest, UIConstraints::SOURCE_LIST_MAX_WIDTH as f32)
     }
 
     /// Article row height plus its divider.
@@ -800,6 +808,9 @@ impl NewsApp {
             Message::WindowResized(id, size) => {
                 if self.main_window == Some(id) && size.width >= 200.0 && size.height >= 200.0 {
                     let old_pitch = self.row_pitch();
+                    let row = *self
+                        .resize_anchor_row
+                        .get_or_insert(self.article_scroll_y / old_pitch);
                     self.window_size = size;
                     self.geometry_gen += 1;
                     let gen_id = self.geometry_gen;
@@ -810,11 +821,14 @@ impl NewsApp {
                         },
                         Message::GeometrySettled,
                     );
-                    return Task::batch([settle_task, self.keep_article_scroll(old_pitch)]);
+                    return Task::batch([settle_task, self.keep_article_scroll(row, old_pitch)]);
                 }
                 Task::none()
             }
             Message::GeometrySettled(gen_id) => {
+                if gen_id == self.geometry_gen {
+                    self.resize_anchor_row = None;
+                }
                 if gen_id == self.geometry_gen && !self.shutting_down {
                     self.persist_geometry_now();
                 }
@@ -906,6 +920,7 @@ impl NewsApp {
                 }
                 Task::none()
             }
+            Message::SidebarStepResize(_) if self.compact_layout() => Task::none(),
             Message::SidebarStepResize(delta) => {
                 let w = self
                     .resized_sidebar(self.sidebar_width, delta as f32)
@@ -967,7 +982,9 @@ impl NewsApp {
 
                 if let Some((src_id, item_id)) = prev_to_mark {
                     if let Err(err) = self.feed_mgr.mark_read(&src_id, &item_id) {
-                        return self.show_toast("Stato non aggiornato", err.to_string(), true);
+                        let toast_task =
+                            self.show_toast("Stato non aggiornato", err.to_string(), true);
+                        return Task::batch([scroll_task, toast_task]);
                     }
                     self.apply_read_in_place(&item_id);
                     return Task::batch([scroll_task, self.sync_navigation()]);
@@ -1403,9 +1420,10 @@ impl NewsApp {
                             .feed_mgr
                             .set_max_items_per_feed(updated.max_items_per_feed as usize);
                         let old_pitch = self.row_pitch();
+                        let row = self.article_scroll_y / old_pitch;
                         self.settings = updated;
                         self.modal = None;
-                        let scroll_task = self.keep_article_scroll(old_pitch);
+                        let scroll_task = self.keep_article_scroll(row, old_pitch);
                         let toast_task = self.show_toast("Impostazioni salvate", "", false);
                         Task::batch([scroll_task, toast_task])
                     }
@@ -1500,19 +1518,20 @@ impl NewsApp {
 
     fn reset_article_scroll(&mut self) -> Task<Message> {
         self.article_scroll_y = 0.0;
+        self.resize_anchor_row = None;
         scrollable::scroll_to(
             self.article_scroll_id.clone(),
             scrollable::AbsoluteOffset { x: 0.0, y: 0.0 },
         )
     }
 
-    /// Keep the same articles on screen after the row height changed.
-    fn keep_article_scroll(&mut self, old_pitch: f32) -> Task<Message> {
+    /// Bring `row` back to the top of the list after the row height changed.
+    fn keep_article_scroll(&mut self, row: f32, old_pitch: f32) -> Task<Message> {
         let row_pitch = self.row_pitch();
         if row_pitch == old_pitch {
             return Task::none();
         }
-        self.article_scroll_y *= row_pitch / old_pitch;
+        self.article_scroll_y = row * row_pitch;
         scrollable::scroll_to(
             self.article_scroll_id.clone(),
             scrollable::AbsoluteOffset {
@@ -1539,6 +1558,7 @@ impl NewsApp {
 
         if let Some(y) = target_y {
             self.article_scroll_y = y;
+            self.resize_anchor_row = None;
             scrollable::scroll_to(
                 self.article_scroll_id.clone(),
                 scrollable::AbsoluteOffset { x: 0.0, y },
@@ -1731,7 +1751,7 @@ impl NewsApp {
         } else {
             245.0
         };
-        let brand_w = fit_text(brand_w, fs);
+        let brand_w = fit_text(brand_w, fs).max((133.0 * fs + 58.0).round());
 
         let logo_content: Element<'_, Message> = match self.icons.app_header() {
             Some(h) => iced_image(h).width(22).height(22).into(),
@@ -2678,7 +2698,7 @@ impl NewsApp {
                         Space::with_width(Length::Fill),
                         neu_btn(
                             "Annulla",
-                            Length::Fixed(110.0),
+                            Length::Fixed(fit_text(110.0, fs)),
                             42.0,
                             14.0,
                             scaled_px(13.0, fs),
@@ -2756,7 +2776,7 @@ impl NewsApp {
                         Space::with_width(Length::Fill),
                         neu_btn(
                             "Annulla",
-                            Length::Fixed(110.0),
+                            Length::Fixed(fit_text(110.0, fs)),
                             42.0,
                             14.0,
                             scaled_px(13.0, fs),
@@ -2766,7 +2786,7 @@ impl NewsApp {
                         ),
                         neu_btn(
                             if self.modal_busy { "Salvo…" } else { "Salva" },
-                            Length::Fixed(110.0),
+                            Length::Fixed(fit_text(110.0, fs)),
                             42.0,
                             14.0,
                             scaled_px(13.0, fs),
@@ -2796,7 +2816,7 @@ impl NewsApp {
                         Space::with_width(Length::Fill),
                         neu_btn(
                             "Annulla",
-                            Length::Fixed(110.0),
+                            Length::Fixed(fit_text(110.0, fs)),
                             42.0,
                             14.0,
                             scaled_px(13.0, fs),
@@ -2810,7 +2830,7 @@ impl NewsApp {
                             } else {
                                 "Rimuovi"
                             },
-                            Length::Fixed(110.0),
+                            Length::Fixed(fit_text(110.0, fs)),
                             42.0,
                             14.0,
                             scaled_px(13.0, fs),
@@ -2893,7 +2913,7 @@ impl NewsApp {
                             text("Dimensione testo")
                                 .size(scaled_px(12.0, fs))
                                 .color(ThemeTokens::MUTED)
-                                .width(Length::Fixed(180.0)),
+                                .width(Length::Fixed(fit_text(180.0, fs))),
                             neu_btn(
                                 "−",
                                 Length::Fixed(36.0),
@@ -2931,7 +2951,7 @@ impl NewsApp {
                             Space::with_width(Length::Fill),
                             neu_btn(
                                 "Apri log",
-                                Length::Fixed(90.0),
+                                Length::Fixed(fit_text(90.0, fs)),
                                 34.0,
                                 12.0,
                                 scaled_px(11.0, fs),
@@ -2950,7 +2970,7 @@ impl NewsApp {
                                 .width(Length::Fill),
                             neu_btn(
                                 "Annulla",
-                                Length::Fixed(110.0),
+                                Length::Fixed(fit_text(110.0, fs)),
                                 42.0,
                                 14.0,
                                 scaled_px(13.0, fs),
@@ -2960,7 +2980,7 @@ impl NewsApp {
                             ),
                             neu_btn(
                                 if self.modal_busy { "Salvo…" } else { "Salva" },
-                                Length::Fixed(110.0),
+                                Length::Fixed(fit_text(110.0, fs)),
                                 42.0,
                                 14.0,
                                 scaled_px(13.0, fs),
@@ -3009,7 +3029,7 @@ impl NewsApp {
                         Space::with_width(Length::Fill),
                         neu_btn(
                             "Copia",
-                            Length::Fixed(100.0),
+                            Length::Fixed(fit_text(100.0, fs)),
                             38.0,
                             14.0,
                             scaled_px(12.0, fs),
@@ -3019,7 +3039,7 @@ impl NewsApp {
                         ),
                         neu_btn(
                             "Chiudi",
-                            Length::Fixed(100.0),
+                            Length::Fixed(fit_text(100.0, fs)),
                             38.0,
                             14.0,
                             scaled_px(12.0, fs),
@@ -3220,7 +3240,12 @@ mod tests {
         assert_eq!(app.resized_sidebar(240.0, -16.0), 240.0);
         assert_eq!(app.resized_sidebar(240.0, 16.0), min + 16.0);
         assert_eq!(app.resized_sidebar(400.0, -16.0), 384.0);
-        assert_eq!(app.resized_sidebar(400.0, -300.0), min);
+        assert_eq!(app.resized_sidebar(min + 16.0, -16.0), 240.0);
+
+        // The chosen width is not on screen here: steps must not change it.
+        app.window_size = Size::new(1100.0, 800.0);
+        let _ = app.update(Message::SidebarStepResize(16));
+        assert_eq!(app.sidebar_width, 240.0);
     }
 
     #[test]
@@ -3232,6 +3257,10 @@ mod tests {
         let _ = app.update(Message::WindowResized(id, Size::new(900.0, 600.0)));
         app.article_scroll_y = 100.0 * app.row_pitch();
         let before = app.row_pitch();
+        app.resize_anchor_row = None;
+        let _ = app.update(Message::WindowResized(id, Size::new(1400.0, 800.0)));
+        // A late scroll notification with the old offset must not move the list.
+        app.article_scroll_y = 100.0 * before;
         let _ = app.update(Message::WindowResized(id, Size::new(1920.0, 1080.0)));
         assert!(app.row_pitch() > before);
         assert!((app.article_scroll_y / app.row_pitch() - 100.0).abs() < 0.01);

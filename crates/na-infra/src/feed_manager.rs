@@ -644,7 +644,7 @@ impl FeedManager {
             .await
             {
                 Ok(res) => return Ok((res, Some(feed.retry_at))),
-                Err(err) if err.stops_discovery() => return Err(err),
+                Err(FeedError::Cancelled) => return Err(FeedError::Cancelled),
                 Err(err) => info!(
                     "Feed provvisorio non più valido per {} ({err}); rifaccio discovery",
                     source.url
@@ -739,7 +739,10 @@ impl FeedManager {
             let in_use = st
                 .provisional_feeds
                 .get(source_id)
-                .filter(|feed| now < feed.retry_at)
+                // The upper bound covers a clock set back in the meantime.
+                .filter(|feed| {
+                    now < feed.retry_at && feed.retry_at <= now + PROVISIONAL_FEED_LIFETIME
+                })
                 .cloned();
             (src, ep, in_use)
         };

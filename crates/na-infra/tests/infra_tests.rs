@@ -564,6 +564,52 @@ async fn second_choice_feed_is_used_only_while_the_main_one_is_broken() {
 }
 
 #[tokio::test]
+async fn unreachable_second_choice_feed_does_not_hide_the_main_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = Timestamp::now();
+    let swapped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let swap = Arc::clone(&swapped);
+    let mock = MockHttp::with_feed_handler(Box::new(move |req, _| {
+        let url = req.url.to_string();
+        let swapped = swap.load(std::sync::atomic::Ordering::Relaxed);
+        let feed = || rss_with_items("F", &[("a", "https://e.example/a", now)]);
+        let result = match url.as_str() {
+            "https://e.example" => ok_http(
+                b"<!DOCTYPE html><html><head>\
+                <link rel=\"alternate\" type=\"application/rss+xml\" href=\"/main\">\
+                <link rel=\"alternate\" type=\"application/rss+xml\" href=\"https://o.example/x\">\
+                </head></html>"
+                    .to_vec(),
+                &url,
+                "",
+                "",
+            ),
+            "https://e.example/main" if swapped => ok_http(feed(), &url, "", ""),
+            "https://o.example/x" if !swapped => ok_http(feed(), &url, "", ""),
+            "https://o.example/x" => Err(FeedError::fetch(url, "host irraggiungibile", None)),
+            _ => Err(FeedError::fetch(url, "HTTP 500", Some(500))),
+        };
+        Box::pin(async move { result })
+    }));
+    let mgr = FeedManager::new(dir.path().join("feeds.json"), mock.clone());
+    let id = mgr.add("https://e.example", "E").unwrap().id();
+    mgr.refresh_at(&id, CancellationToken::new(), now)
+        .await
+        .unwrap();
+    assert_eq!(mgr.get(&id).unwrap().resolved_feed_url, "");
+
+    swapped.store(true, std::sync::atomic::Ordering::Relaxed);
+    let later = now + SignedDuration::from_mins(5);
+    mgr.refresh_at(&id, CancellationToken::new(), later)
+        .await
+        .unwrap();
+    assert_eq!(
+        mgr.get(&id).unwrap().resolved_feed_url,
+        "https://e.example/main"
+    );
+}
+
+#[tokio::test]
 async fn feed_manager_refresh_all_pre_cancelled_does_zero_network() {
     let dir = tempfile::tempdir().unwrap();
     let paths = AppPaths::in_root(dir.path());
