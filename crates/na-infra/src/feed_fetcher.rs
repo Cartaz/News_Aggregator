@@ -164,11 +164,16 @@ async fn try_candidates(
             return Err(FeedError::Cancelled);
         }
         info!("Auto-discovery: provo {candidate}");
-        match fetch_candidate(
+        match fetch_feed_only(
             client,
-            candidate,
+            FeedRequest {
+                url: candidate,
+                timeout_secs,
+                etag: "",
+                last_modified: "",
+                max_bytes: FeedDefaults::MAX_FEED_BYTES,
+            },
             source_id,
-            timeout_secs,
             cancel.clone(),
             now,
         )
@@ -192,29 +197,19 @@ async fn try_candidates(
     Err(temporary_failure.unwrap_or(failure))
 }
 
-async fn fetch_candidate(
+/// Fetch a URL that must be a feed itself: no discovery.
+pub(crate) async fn fetch_feed_only(
     client: &dyn HttpClient,
-    url: &str,
+    request: FeedRequest<'_>,
     source_id: &str,
-    timeout_secs: u64,
     cancel: CancellationToken,
     now: Timestamp,
 ) -> Result<FeedFetchResult, FeedError> {
     if cancel.is_cancelled() {
         return Err(FeedError::Cancelled);
     }
-    let response = client
-        .fetch_feed(
-            FeedRequest {
-                url,
-                timeout_secs,
-                etag: "",
-                last_modified: "",
-                max_bytes: FeedDefaults::MAX_FEED_BYTES,
-            },
-            cancel.clone(),
-        )
-        .await?;
+    let url = request.url;
+    let response = client.fetch_feed(request, cancel.clone()).await?;
 
     if cancel.is_cancelled() {
         return Err(FeedError::Cancelled);

@@ -19,8 +19,8 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
-use crate::feed_fetcher::{FeedFetchResult, fetch_and_parse_resolved};
-use crate::http::HttpClient;
+use crate::feed_fetcher::{FeedFetchResult, fetch_and_parse_resolved, fetch_feed_only};
+use crate::http::{FeedRequest, HttpClient};
 use crate::paths::back_up_damaged_file;
 
 #[derive(Debug, Clone)]
@@ -616,7 +616,47 @@ impl FeedManager {
         }
     }
 
+    /// Fetch a source. The second value is set when the result comes from a
+    /// provisional feed: the time to look for the main one again.
     async fn fetch_source(
+        &self,
+        source: &mut FeedSource,
+        provisional: Option<&ProvisionalFeed>,
+        cancel: &CancellationToken,
+        now: Timestamp,
+    ) -> Result<(FeedFetchResult, Option<Timestamp>), FeedError> {
+        if let Some(feed) = provisional {
+            debug!("Uso feed provvisorio per {}: {}", source.url, feed.url);
+            let request = FeedRequest {
+                url: &feed.url,
+                timeout_secs: FeedDefaults::REQUEST_TIMEOUT_SECONDS,
+                etag: &feed.etag,
+                last_modified: &feed.last_modified,
+                max_bytes: FeedDefaults::MAX_FEED_BYTES,
+            };
+            match fetch_feed_only(
+                self.http.as_ref(),
+                request,
+                &source.id(),
+                cancel.clone(),
+                now,
+            )
+            .await
+            {
+                Ok(res) => return Ok((res, Some(feed.retry_at))),
+                Err(err) if err.stops_discovery() => return Err(err),
+                Err(err) => info!(
+                    "Feed provvisorio non più valido per {} ({err}); rifaccio discovery",
+                    source.url
+                ),
+            }
+        }
+        let result = self.fetch_main_source(source, cancel, now).await?;
+        let retry_at = result.provisional.then(|| now + PROVISIONAL_FEED_LIFETIME);
+        Ok((result, retry_at))
+    }
+
+    async fn fetch_main_source(
         &self,
         source: &mut FeedSource,
         cancel: &CancellationToken,
@@ -690,7 +730,7 @@ impl FeedManager {
         }
         let (mut source, epoch, in_use) = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let mut src = st
+            let src = st
                 .sources
                 .get(source_id)
                 .cloned()
@@ -701,11 +741,6 @@ impl FeedManager {
                 .get(source_id)
                 .filter(|feed| now < feed.retry_at)
                 .cloned();
-            if let Some(feed) = &in_use {
-                src.resolved_feed_url = feed.url.clone();
-                src.http_etag = feed.etag.clone();
-                src.http_last_modified = feed.last_modified.clone();
-            }
             (src, ep, in_use)
         };
 
@@ -714,8 +749,11 @@ impl FeedManager {
             url: source.url.clone(),
         });
 
-        let result = match self.fetch_source(&mut source, &cancel, now).await {
-            Ok(res) => res,
+        let fetched = self
+            .fetch_source(&mut source, in_use.as_ref(), &cancel, now)
+            .await;
+        let (result, retry_at) = match fetched {
+            Ok(fetched) => fetched,
             Err(FeedError::Cancelled) => {
                 self.emit(FeedEvent::FeedRefreshCancelled {
                     source_id: source_id.to_string(),
@@ -727,7 +765,9 @@ impl FeedManager {
                 let stale = {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     if st.is_current(source_id, epoch) {
-                        st.provisional_feeds.remove(source_id);
+                        if !err.stops_discovery() {
+                            st.provisional_feeds.remove(source_id);
+                        }
                         if let Some(current) = st.sources.get_mut(source_id) {
                             // `last_error` stays in memory only (does NOT mark dirty).
                             current.last_error = err.to_string();
@@ -780,14 +820,7 @@ impl FeedManager {
             Some(filtered)
         };
 
-        let provisional = if result.provisional {
-            Some(now + PROVISIONAL_FEED_LIFETIME)
-        } else {
-            in_use
-                .filter(|feed| feed.url == result.resolved_url)
-                .map(|feed| feed.retry_at)
-        }
-        .map(|retry_at| ProvisionalFeed {
+        let provisional = retry_at.map(|retry_at| ProvisionalFeed {
             url: result.resolved_url.clone(),
             etag: result.etag.clone(),
             last_modified: result.last_modified.clone(),

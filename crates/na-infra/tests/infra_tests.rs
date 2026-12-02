@@ -504,7 +504,9 @@ async fn second_choice_feed_is_used_only_while_the_main_one_is_broken() {
     let path = dir.path().join("feeds.json");
     let now = Timestamp::now();
     let main_works = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let second_is_feed = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let works = Arc::clone(&main_works);
+    let second_works = Arc::clone(&second_is_feed);
     let mock = MockHttp::with_feed_handler(Box::new(move |req, _| {
         let page = b"<!DOCTYPE html><html><head>\
             <link rel=\"alternate\" type=\"application/rss+xml\" href=\"/main\">\
@@ -516,7 +518,13 @@ async fn second_choice_feed_is_used_only_while_the_main_one_is_broken() {
             "https://e.example/main" if works.load(std::sync::atomic::Ordering::Relaxed) => {
                 ok_http(feed("Main"), &url, "\"m\"", "")
             }
-            "https://e.example/second" => ok_http(feed("Second"), &url, "\"s\"", ""),
+            "https://e.example/second" if second_works.load(std::sync::atomic::Ordering::Relaxed) => {
+                ok_http(feed("Second"), &url, "\"s\"", "")
+            }
+            "https://e.example/second" => {
+                ok_http(b"<!DOCTYPE html><link rel=\"alternate\" type=\"application/rss+xml\" href=\"/comments\">".to_vec(), &url, "", "")
+            }
+            "https://e.example/comments" => ok_http(feed("Comments"), &url, "", ""),
             _ => Err(FeedError::fetch(url, "HTTP 500", Some(500))),
         };
         Box::pin(async move { result })
@@ -545,8 +553,11 @@ async fn second_choice_feed_is_used_only_while_the_main_one_is_broken() {
     assert_eq!(mgr.get(&id).unwrap().resolved_feed_url, "");
     assert_eq!(mgr.get(&id).unwrap().http_etag, "");
 
+    // A broken second feed sends us back to the main one at once, and its own
+    // links are never followed.
     main_works.store(true, std::sync::atomic::Ordering::Relaxed);
-    refresh(60).await.unwrap();
+    second_is_feed.store(false, std::sync::atomic::Ordering::Relaxed);
+    refresh(59).await.unwrap();
     let source = mgr.get(&id).unwrap();
     assert_eq!(source.resolved_feed_url, "https://e.example/main");
     assert_eq!(source.http_etag, "\"m\"");
