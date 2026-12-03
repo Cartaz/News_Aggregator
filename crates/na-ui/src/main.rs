@@ -8,6 +8,7 @@ mod app;
 mod icons;
 mod widgets;
 
+use std::cell::RefCell;
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -104,7 +105,14 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
     };
-    let outcome = iced::daemon(NewsApp::title, NewsApp::update, NewsApp::view)
+    // iced asks for a function it could call again, but starts the application once.
+    let start = RefCell::new(Some((flags, paths, instance)));
+    let boot = move || {
+        let (flags, paths, instance) = start.take().expect("the application starts once");
+        NewsApp::new(flags, paths, instance)
+    };
+    let outcome = iced::daemon(boot, NewsApp::update, NewsApp::view)
+        .title(NewsApp::title)
         .subscription(NewsApp::subscription)
         .theme(NewsApp::theme)
         .default_font(iced::Font::with_name(ThemeTokens::FONT_NAME))
@@ -113,7 +121,7 @@ fn main() -> ExitCode {
             default_font: iced::Font::with_name(ThemeTokens::FONT_NAME),
             ..Default::default()
         })
-        .run_with(move || NewsApp::new(flags, paths, instance));
+        .run();
     match outcome {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
