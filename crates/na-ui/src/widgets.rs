@@ -1,7 +1,9 @@
 //! Dark Neumorphism widgets shared by the application views.
 
 use iced::alignment::{Horizontal, Vertical};
-use iced::widget::{Space, button, column, container, mouse_area, opaque, row, text, text_input};
+use iced::widget::{
+    self, Space, button, column, container, mouse_area, opaque, row, text, text_input,
+};
 use iced::{Alignment, Background, Border, Color, Element, Font, Length, Shadow, font};
 use na_core::constants::UIConstraints;
 use suite_ui::{
@@ -16,7 +18,8 @@ pub const MODAL_BACKDROP: Color = Color::from_rgba(0.0, 0.0, 0.0, 0.56);
 
 pub fn font_semibold() -> Font {
     Font {
-        weight: font::Weight::Semibold,
+        // Noto Sans often has no semibold file: iced would fall back to bold.
+        weight: font::Weight::Medium,
         ..Font::with_name(ThemeTokens::FONT_NAME)
     }
 }
@@ -98,6 +101,7 @@ pub fn neu_btn<'a, Message: Clone + 'a>(
                 radius: radius.into(),
             },
             shadow: Shadow::default(),
+            snap: false,
         }
     });
 
@@ -146,6 +150,7 @@ pub fn neu_icon_btn<'a, Message: Clone + 'a>(
             radius: radius.into(),
         },
         shadow: Shadow::default(),
+        snap: false,
     });
 
     if enabled && let Some(msg) = on_press {
@@ -171,7 +176,7 @@ pub fn neu_toggle<'a, Message: Clone + 'a>(
         TEXT_MUTED
     };
 
-    let dot = container(Space::new(9.0, 9.0)).style(move |_| container::Style {
+    let dot = container(Space::new().width(9.0).height(9.0)).style(move |_| container::Style {
         background: Some(Background::Color(dot_color)),
         border: Border {
             color: Color::TRANSPARENT,
@@ -193,11 +198,11 @@ pub fn neu_toggle<'a, Message: Clone + 'a>(
     .radius(9.0);
 
     let track_content: Element<'a, Message> = if checked {
-        row![Space::with_width(Length::Fixed(24.0)), thumb]
+        row![Space::new().width(Length::Fixed(24.0)), thumb]
             .align_y(Alignment::Center)
             .into()
     } else {
-        row![Space::with_width(Length::Fixed(4.0)), thumb]
+        row![Space::new().width(Length::Fixed(4.0)), thumb]
             .align_y(Alignment::Center)
             .into()
     };
@@ -237,7 +242,7 @@ pub fn neu_text_field<'a, Message: Clone + 'a>(
     font_scale: f32,
     on_input: impl Fn(String) -> Message + 'a,
     on_submit: Option<Message>,
-    id: Option<text_input::Id>,
+    id: Option<widget::Id>,
 ) -> Element<'a, Message> {
     let mut input = text_input(placeholder, value)
         .on_input(on_input)
@@ -267,12 +272,13 @@ pub fn neu_text_field<'a, Message: Clone + 'a>(
 }
 
 /// Horizontal 1px subtle divider matching `Theme.line`.
-pub fn divider_line<'a, Message: 'a>() -> Element<'a, Message> {
-    container(Space::new(Length::Fill, Length::Fixed(1.0)))
+pub fn divider_line<'a, Message: 'a>(visible: bool) -> Element<'a, Message> {
+    let color = if visible { LINE } else { Color::TRANSPARENT };
+    container(Space::new().width(Length::Fill).height(Length::Fixed(1.0)))
         .width(Length::Fill)
         .height(Length::Fixed(1.0))
-        .style(|_| container::Style {
-            background: Some(Background::Color(LINE)),
+        .style(move |_| container::Style {
+            background: Some(Background::Color(color)),
             ..Default::default()
         })
         .into()
@@ -355,7 +361,7 @@ pub fn toast_overlay<'a, Message: 'a>(
     } else {
         ThemeTokens::ACCENT
     };
-    let bar = container(Space::new(4.0, 58.0)).style(move |_| container::Style {
+    let bar = container(Space::new().width(4.0).height(58.0)).style(move |_| container::Style {
         background: Some(Background::Color(bar_color)),
         border: Border {
             color: Color::TRANSPARENT,

@@ -1,13 +1,14 @@
 //! News Aggregator — Native Rust Dark Neumorphism desktop application.
 //!
 //! Uses `iced::daemon` (`tiny-skia` on Wayland `wl_shm`) with bounded thread pools
-//! (`TOKIO_WORKER_THREADS=2`, `RAYON_NUM_THREADS=2`, `MALLOC_ARENA_MAX=2`) for
+//! (`TOKIO_WORKER_THREADS=2`, `MALLOC_ARENA_MAX=2`) for
 //! minimal idle PSS (<= 35 MiB open, <= 14 MiB hidden in system tray).
 
 mod app;
 mod icons;
 mod widgets;
 
+use std::cell::RefCell;
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -61,14 +62,11 @@ fn run_core_benchmark() {
 }
 
 fn main() -> ExitCode {
-    // Bound worker thread pools BEFORE iced/tokio/rayon initialize.
+    // Bound worker thread pools BEFORE iced and tokio initialize.
     // SAFETY: invoked at the very beginning of `main()` before spawning any threads.
     unsafe {
         if std::env::var_os("TOKIO_WORKER_THREADS").is_none() {
             std::env::set_var("TOKIO_WORKER_THREADS", "2");
-        }
-        if std::env::var_os("RAYON_NUM_THREADS").is_none() {
-            std::env::set_var("RAYON_NUM_THREADS", "2");
         }
         if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
             std::env::set_var("MALLOC_ARENA_MAX", "2");
@@ -104,7 +102,14 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
     };
-    let outcome = iced::daemon(NewsApp::title, NewsApp::update, NewsApp::view)
+    // iced asks for a function it could call again, but starts the application once.
+    let start = RefCell::new(Some((flags, paths, instance)));
+    let boot = move || {
+        let (flags, paths, instance) = start.take().expect("the application starts once");
+        NewsApp::new(flags, paths, instance)
+    };
+    let outcome = iced::daemon(boot, NewsApp::update, NewsApp::view)
+        .title(NewsApp::title)
         .subscription(NewsApp::subscription)
         .theme(NewsApp::theme)
         .default_font(iced::Font::with_name(ThemeTokens::FONT_NAME))
@@ -113,7 +118,7 @@ fn main() -> ExitCode {
             default_font: iced::Font::with_name(ThemeTokens::FONT_NAME),
             ..Default::default()
         })
-        .run_with(move || NewsApp::new(flags, paths, instance));
+        .run();
     match outcome {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {

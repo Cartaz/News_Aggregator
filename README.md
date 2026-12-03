@@ -11,7 +11,7 @@ Aggregatore desktop **RSS/Atom esclusivamente testuale** per Linux / KDE Plasma 
 - **Persistenza a due velocità**: mutazioni catalogo (`add`/`remove`/`update_feed`) scritte atomicamente prima del commit; refresh e stato letto con debounce `2.0 s`, batching su `refresh_all` e flush obbligatorio su shutdown.
 - **HTTP moderno con fallback WAF pigro**: `reqwest` (`rustls`, `gzip`, `deflate`, `brotli`, connection pooling, conditional `ETag`/`Last-Modified` e HTTP `304`, limite streaming `10 MiB`, cancellazione istantanea via `CancellationToken`) con fallback pigro a `curl` solo su `403`/`503`, challenge Cloudflare o errori TLS. I certificati sono verificati contro le radici di sistema.
 - **Auto-discovery feed & favicon monocromatiche**: `<link rel="alternate">`, fallback `<a>` stesso sito, percorsi root standard, override Bloomberg / The Economist, cache favicon solo raster (`png`, `ico`, `gif`, `jpg`, massimo `1024×1024`; niente SVG o WebP), sentinella `.miss` (TTL `6 h`) e colorizzazione monocromatica `#FF6600` luminance-preserving.
-- **System Tray StatusNotifierItem & Close-to-Tray**: badge dinamico `64×64` ARGB32 (`0..99+` in `#FF6600` con contorno `#141414`), notifiche desktop D-Bus (`org.freedesktop.Notifications`) e chiusura finestra nel tray con rilascio completo del framebuffer Wayland (**~12.2 MiB PSS**).
+- **System Tray StatusNotifierItem & Close-to-Tray**: badge dinamico `64×64` ARGB32 (`0..99+` in `#FF6600` con contorno `#141414`), notifiche desktop D-Bus (`org.freedesktop.Notifications`) e chiusura finestra nel tray con rilascio completo del framebuffer Wayland (**~13 MiB PSS**).
 
 ## Architettura Workspace
 
@@ -55,7 +55,7 @@ News_Aggregator/
 |---|---|
 | `NEWS_AGGREGATOR_LOG_LEVEL` | Livello del log: `ERROR`, `WARNING`, `INFO` (predefinito), `DEBUG`, `TRACE` |
 | `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME` | Cartelle di impostazioni, dati e log |
-| `TOKIO_WORKER_THREADS`, `RAYON_NUM_THREADS`, `MALLOC_ARENA_MAX` | Limiti di thread e memoria (predefinito `2`) |
+| `TOKIO_WORKER_THREADS`, `MALLOC_ARENA_MAX` | Limiti di thread e memoria (predefinito `2`) |
 
 Quasi tutte le impostazioni si modificano dall'applicazione. Solo in `settings.json`: `max_items_per_feed` (da `1` a `500`, predefinito `50`), il numero di articoli conservati per feed. Gli articoli più vecchi di 48 ore non vengono mostrati.
 

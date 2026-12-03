@@ -6,6 +6,7 @@
 //!   all suspend on async channels/signals (0.0% idle CPU).
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::os::unix::net::UnixDatagram;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -16,8 +17,8 @@ use futures_util::stream::{self, BoxStream};
 use iced::alignment::{Horizontal, Vertical};
 use iced::keyboard::{self, Key, Modifiers};
 use iced::widget::{
-    Space, column, container, image as iced_image, mouse_area, row, scrollable, stack, text,
-    text_input,
+    self, Space, column, container, image as iced_image, mouse_area, operation, row, scrollable,
+    stack, text, text_input,
 };
 use iced::{
     Alignment, Background, Border, Color, Element, Length, Size, Subscription, Task, event, window,
@@ -211,8 +212,8 @@ pub struct NewsApp {
 
     all_articles: Vec<ArticleRowData>,
     visible_articles: Vec<ArticleRowData>,
-    article_scroll_id: scrollable::Id,
-    detail_scroll_id: scrollable::Id,
+    article_scroll_id: widget::Id,
+    detail_scroll_id: widget::Id,
     article_scroll_y: f32,
     article_viewport_h: f32,
     /// Row at the top of the list while the window is being resized.
@@ -222,7 +223,7 @@ pub struct NewsApp {
     selected_article_source: String,
     search_query: String,
     unread_only: bool,
-    search_input_id: text_input::Id,
+    search_input_id: widget::Id,
 
     refresh_state: RefreshState,
     refresh_cancel: Option<CancellationToken>,
@@ -305,8 +306,8 @@ impl NewsApp {
             selected_source_row: 0,
             all_articles: Vec::new(),
             visible_articles: Vec::new(),
-            article_scroll_id: scrollable::Id::unique(),
-            detail_scroll_id: scrollable::Id::unique(),
+            article_scroll_id: widget::Id::unique(),
+            detail_scroll_id: widget::Id::unique(),
             article_scroll_y: 0.0,
             article_viewport_h: 650.0,
             resize_anchor_row: None,
@@ -314,7 +315,7 @@ impl NewsApp {
             selected_article: None,
             selected_article_source: String::new(),
             search_query: String::new(),
-            search_input_id: text_input::Id::unique(),
+            search_input_id: widget::Id::unique(),
             refresh_state: RefreshState::default(),
             refresh_cancel: None,
             refresh_requested_by_user: false,
@@ -970,7 +971,7 @@ impl NewsApp {
                 self.selected_article_id = Some(row.item.id.clone());
                 self.selected_article = Some(row.item);
                 self.selected_article_source = row.source_title;
-                let scroll_task = scrollable::scroll_to(
+                let scroll_task = operation::scroll_to(
                     self.detail_scroll_id.clone(),
                     scrollable::AbsoluteOffset { x: 0.0, y: 0.0 },
                 );
@@ -1514,7 +1515,7 @@ impl NewsApp {
     fn reset_article_scroll(&mut self) -> Task<Message> {
         self.article_scroll_y = 0.0;
         self.resize_anchor_row = None;
-        scrollable::scroll_to(
+        operation::scroll_to(
             self.article_scroll_id.clone(),
             scrollable::AbsoluteOffset { x: 0.0, y: 0.0 },
         )
@@ -1527,7 +1528,7 @@ impl NewsApp {
             return Task::none();
         }
         self.article_scroll_y = row * row_pitch;
-        scrollable::scroll_to(
+        operation::scroll_to(
             self.article_scroll_id.clone(),
             scrollable::AbsoluteOffset {
                 x: 0.0,
@@ -1554,7 +1555,7 @@ impl NewsApp {
         if let Some(y) = target_y {
             self.article_scroll_y = y;
             self.resize_anchor_row = None;
-            scrollable::scroll_to(
+            operation::scroll_to(
                 self.article_scroll_id.clone(),
                 scrollable::AbsoluteOffset { x: 0.0, y },
             )
@@ -1584,7 +1585,7 @@ impl NewsApp {
 
         if ctrl && let Key::Character(ref c) = key {
             match c.to_ascii_lowercase().as_str() {
-                "f" => return text_input::focus(self.search_input_id.clone()),
+                "f" => return operation::focus(self.search_input_id.clone()),
                 "n" => return self.update(Message::OpenAddFeed),
                 "r" if shift => return self.update(Message::RefreshSelectedFeed),
                 "r" => return self.update(Message::RefreshAll),
@@ -1649,14 +1650,11 @@ impl NewsApp {
                 _ => None,
             }),
             Subscription::run(posix_signal_stream),
-            Subscription::run_with_id(
-                "tray-commands",
-                tray_command_stream(Arc::clone(&self.tray_rx)),
-            ),
-            Subscription::run_with_id("feed-events", feed_event_stream(Arc::clone(&self.feed_mgr))),
-            Subscription::run_with_id(
-                "instance-requests",
-                show_request_stream(Arc::clone(&self.instance_socket)),
+            Subscription::run_with(Source(Arc::clone(&self.tray_rx)), tray_command_stream),
+            Subscription::run_with(Source(Arc::clone(&self.feed_mgr)), feed_event_stream),
+            Subscription::run_with(
+                Source(Arc::clone(&self.instance_socket)),
+                show_request_stream,
             ),
         ];
 
@@ -1711,11 +1709,7 @@ impl NewsApp {
         )
         .width(Length::Fill)
         .height(Length::Fill)
-        .padding(shell_margin)
-        .style(|_| container::Style {
-            background: Some(Background::Color(ThemeTokens::SURFACE)),
-            ..Default::default()
-        });
+        .padding(shell_margin);
 
         let mut layers: Vec<Element<'_, Message>> = vec![shell.into()];
 
@@ -1927,7 +1921,7 @@ impl NewsApp {
                     Color::from_rgba(0.0, 0.0, 0.0, 0.45)
                 };
                 segs = segs.push(
-                    container(Space::new(Length::Fill, Length::Fixed(4.0)))
+                    container(Space::new().width(Length::Fill).height(Length::Fixed(4.0)))
                         .width(Length::Fill)
                         .height(Length::Fixed(4.0))
                         .style(move |_| container::Style {
@@ -1994,7 +1988,7 @@ impl NewsApp {
         for (idx, row_data) in self.source_rows.iter().enumerate() {
             if row_data.first_feed {
                 list_col = list_col.push(
-                    container(divider_line())
+                    container(divider_line(true))
                         .padding([2, 9])
                         .width(Length::Fill),
                 );
@@ -2200,7 +2194,7 @@ impl NewsApp {
     }
 
     fn view_sidebar_separator(&self) -> Element<'_, Message> {
-        let grip = container(Space::new(1.0, 42.0)).style(|_| container::Style {
+        let grip = container(Space::new().width(1.0).height(42.0)).style(|_| container::Style {
             background: Some(Background::Color(TEXT_MUTED)),
             ..Default::default()
         });
@@ -2326,7 +2320,7 @@ impl NewsApp {
         let body: Element<'_, Message> = if self.visible_articles.is_empty() {
             let empty_glyph: Element<'_, Message> = match self.icons.empty_article() {
                 Some(h) => iced_image(h).width(28).height(28).into(),
-                None => Space::new(28.0, 28.0).into(),
+                None => Space::new().width(28.0).height(28.0).into(),
             };
             container(
                 column![
@@ -2362,7 +2356,7 @@ impl NewsApp {
 
             let mut col = column![].spacing(0).width(Length::Fill);
             if start > 0 {
-                col = col.push(Space::with_height(Length::Fixed(start as f32 * row_pitch)));
+                col = col.push(Space::new().height(Length::Fixed(start as f32 * row_pitch)));
             }
 
             for (idx, row_data) in self.visible_articles[start..end]
@@ -2372,14 +2366,11 @@ impl NewsApp {
             {
                 let selected =
                     self.selected_article_id.as_deref() == Some(row_data.item.id.as_str());
-                let top_div: Element<'_, Message> = if idx > 0 && !selected {
-                    container(divider_line())
-                        .padding([0, 8])
-                        .width(Length::Fill)
-                        .into()
-                } else {
-                    Space::with_height(Length::Fixed(1.0)).into()
-                };
+                // Rows draw the same shapes whether read or not: the renderer compares frames
+                // by position and would redraw all the rows below.
+                let top_div = container(divider_line(idx > 0 && !selected))
+                    .padding([0, 8])
+                    .width(Length::Fill);
                 col = col.push(top_div);
 
                 let title_color = if selected {
@@ -2390,21 +2381,22 @@ impl NewsApp {
                     ThemeTokens::TEXT
                 };
 
-                let unread_dot: Element<'_, Message> = if !row_data.item.read {
-                    container(Space::new(7.0, 7.0))
-                        .style(|_| container::Style {
-                            background: Some(Background::Color(ThemeTokens::ACCENT)),
-                            border: Border {
-                                color: Color::TRANSPARENT,
-                                width: 0.0,
-                                radius: 4.0.into(),
-                            },
-                            ..Default::default()
-                        })
-                        .into()
+                let dot_color = if row_data.item.read {
+                    Color::TRANSPARENT
                 } else {
-                    Space::new(7.0, 7.0).into()
+                    ThemeTokens::ACCENT
                 };
+                let unread_dot = container(Space::new().width(7.0).height(7.0)).style(move |_| {
+                    container::Style {
+                        background: Some(Background::Color(dot_color)),
+                        border: Border {
+                            color: Color::TRANSPARENT,
+                            width: 0.0,
+                            radius: 4.0.into(),
+                        },
+                        ..Default::default()
+                    }
+                });
 
                 let title_text = if row_data.item.title.is_empty() {
                     "Senza titolo"
@@ -2489,9 +2481,7 @@ impl NewsApp {
 
             let trailing = total_rows.saturating_sub(end);
             if trailing > 0 {
-                col = col.push(Space::with_height(Length::Fixed(
-                    trailing as f32 * row_pitch,
-                )));
+                col = col.push(Space::new().height(Length::Fixed(trailing as f32 * row_pitch)));
             }
 
             scrollable(col)
@@ -2560,7 +2550,7 @@ impl NewsApp {
                 article.summary.as_str()
             };
 
-            content = content.push(divider_line()).push(
+            content = content.push(divider_line(true)).push(
                 text(summary_str)
                     .size(scaled_px(14.0, fs))
                     .line_height(1.6)
@@ -2625,7 +2615,7 @@ impl NewsApp {
         } else {
             let empty_glyph: Element<'_, Message> = match self.icons.empty_article() {
                 Some(h) => iced_image(h).width(32).height(32).into(),
-                None => Space::new(32.0, 32.0).into(),
+                None => Space::new().width(32.0).height(32.0).into(),
             };
             container(
                 column![
@@ -2688,9 +2678,9 @@ impl NewsApp {
                     text("Se il sito espone un feed RSS/Atom diretto, usa quell’indirizzo.")
                         .size(scaled_px(11.0, fs))
                         .color(TEXT_MUTED),
-                    Space::with_height(Length::Fill),
+                    Space::new().height(Length::Fill),
                     row![
-                        Space::with_width(Length::Fill),
+                        Space::new().width(Length::Fill),
                         neu_btn(
                             "Annulla",
                             Length::Fixed(fit_text(110.0, fs)),
@@ -2766,9 +2756,9 @@ impl NewsApp {
                     text(url.clone())
                         .size(scaled_px(10.0, fs))
                         .color(TEXT_MUTED),
-                    Space::with_height(Length::Fill),
+                    Space::new().height(Length::Fill),
                     row![
-                        Space::with_width(Length::Fill),
+                        Space::new().width(Length::Fill),
                         neu_btn(
                             "Annulla",
                             Length::Fixed(fit_text(110.0, fs)),
@@ -2806,9 +2796,9 @@ impl NewsApp {
                     ))
                     .size(scaled_px(13.0, fs))
                     .color(ThemeTokens::MUTED),
-                    Space::with_height(Length::Fill),
+                    Space::new().height(Length::Fill),
                     row![
-                        Space::with_width(Length::Fill),
+                        Space::new().width(Length::Fill),
                         neu_btn(
                             "Annulla",
                             Length::Fixed(fit_text(110.0, fs)),
@@ -2878,7 +2868,7 @@ impl NewsApp {
                             .font(font_bold())
                             .color(ThemeTokens::TEXT),
                         interval_row,
-                        divider_line(),
+                        divider_line(true),
                         row![
                             text("Segna letto quando cambi articolo")
                                 .size(scaled_px(12.0, fs))
@@ -2903,7 +2893,7 @@ impl NewsApp {
                             neu_toggle(*close_to_tray, Message::SettingsToggleCloseToTray),
                         ]
                         .align_y(Alignment::Center),
-                        divider_line(),
+                        divider_line(true),
                         row![
                             text("Dimensione testo")
                                 .size(scaled_px(12.0, fs))
@@ -2943,7 +2933,7 @@ impl NewsApp {
                                 true,
                                 Some(Message::SettingsScaleDelta(0.05)),
                             ),
-                            Space::with_width(Length::Fill),
+                            Space::new().width(Length::Fill),
                             neu_btn(
                                 "Apri log",
                                 Length::Fixed(90.0),
@@ -2957,7 +2947,7 @@ impl NewsApp {
                         ]
                         .spacing(10)
                         .align_y(Alignment::Center),
-                        Space::with_height(Length::Fill),
+                        Space::new().height(Length::Fill),
                         row![
                             text(format!("Versione {}", AppMeta::VERSION))
                                 .size(scaled_px(11.0, fs))
@@ -3021,7 +3011,7 @@ impl NewsApp {
                     .padding(12)
                     .radius(ThemeTokens::CONTROL_RADIUS),
                     row![
-                        Space::with_width(Length::Fill),
+                        Space::new().width(Length::Fill),
                         neu_btn(
                             "Copia",
                             Length::Fixed(fit_text(100.0, fs)),
@@ -3103,10 +3093,19 @@ fn posix_signal_stream() -> BoxStream<'static, Message> {
     }))
 }
 
-fn tray_command_stream(
-    rx_slot: Arc<Mutex<Option<tokio_mpsc::UnboundedReceiver<TrayCommand>>>>,
-) -> BoxStream<'static, Message> {
-    // `subscription()` runs after every message: take the receiver only once polled.
+/// Shared object a subscription reads from, told apart by its address.
+struct Source<T>(Arc<T>);
+
+impl<T> Hash for Source<T> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.0).hash(state);
+    }
+}
+
+type TrayReceiver = Mutex<Option<tokio_mpsc::UnboundedReceiver<TrayCommand>>>;
+
+fn tray_command_stream(source: &Source<TrayReceiver>) -> BoxStream<'static, Message> {
+    let rx_slot = Arc::clone(&source.0);
     lazy_stream(move || {
         let rx = rx_slot.lock().ok().and_then(|mut g| g.take());
         stream::unfold(rx, |mut maybe_rx| async move {
@@ -3120,7 +3119,7 @@ fn tray_command_stream(
     })
 }
 
-/// Build the stream on its first poll instead of when it is described.
+/// Build the stream on its first poll, inside the async runtime.
 fn lazy_stream(
     build: impl FnOnce() -> BoxStream<'static, Message> + Send + 'static,
 ) -> BoxStream<'static, Message> {
@@ -3129,8 +3128,9 @@ fn lazy_stream(
 
 /// A second launch asks this instance to show its window.
 fn show_request_stream(
-    socket_slot: Arc<Mutex<Option<UnixDatagram>>>,
+    source: &Source<Mutex<Option<UnixDatagram>>>,
 ) -> BoxStream<'static, Message> {
+    let socket_slot = Arc::clone(&source.0);
     lazy_stream(move || {
         let socket = socket_slot
             .lock()
@@ -3154,7 +3154,8 @@ fn show_request_stream(
     })
 }
 
-fn feed_event_stream(feed_mgr: Arc<FeedManager>) -> BoxStream<'static, Message> {
+fn feed_event_stream(source: &Source<FeedManager>) -> BoxStream<'static, Message> {
+    let feed_mgr = Arc::clone(&source.0);
     lazy_stream(move || {
         stream::unfold(feed_mgr.subscribe(), |mut receiver| async move {
             loop {

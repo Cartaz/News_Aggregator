@@ -20,7 +20,8 @@ Le fasi 1-7 sono state eseguite nel branch `audit/2026-12-02`; i punti qui sotto
 - **M9**: le favicon SVG e WebP non sono più scaricate. Un sito che offre solo quelle mostra l'icona generica.
 - **B10**: i pulsanti restano tra 0,75 e 1,5. Da v2.1.0 righe, riquadri e sidebar crescono con il testo scelto e a 1,5 si legge tutto (3 dicembre, provato a 900, 1280 e 1920 px).
 - **Feed con candidato principale sempre in errore**: da v2.1.0 il feed di riserva trovato resta in memoria per un'ora, senza rifare la ricerca a ogni aggiornamento. «Aggiorna» sul singolo feed riprova subito quello principale.
-- **B15 / fase 8**: aggiornati reqwest 0.13 e le dipendenze compatibili. iced 0.14, resvg e image restano fermi: vanno aggiornati insieme a `rust-suite-common`, condivisa con altre app.
+- **B15 / fase 8**: aggiornati reqwest 0.13, le dipendenze compatibili e iced 0.14, insieme a `rust-suite-common` (3 dicembre, v2.1.1). resvg e image restano fermi.
+- **Lentezza nel passare da una notizia all'altra** (3 dicembre, non trovata dall'analisi): a ogni clic il renderer ridisegnava per intero ombre e riquadri grandi quanto i pannelli, una volta per ciascuna delle 17-28 zone cambiate. Ora ombre e riquadri sono divisi in pezzi piccoli: da circa 400 ms a circa 8 ms per il primo fotogramma (1920×1052).
 
 ---
 
