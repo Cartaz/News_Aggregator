@@ -44,7 +44,7 @@ use na_infra::settings_store::SettingsManager;
 use na_infra::single_instance::{InstanceGuard, next_show_request};
 use na_infra::site_icon_service::SiteIconService;
 use suite_dbus::DesktopNotifier;
-use suite_ui::{ThemeTokens, neu_inset, neu_raised_soft, neu_raised_strong, styles};
+use suite_ui::{ThemeTokens, neu_inset, neu_raised_soft, neu_raised_strong, styles, window_root};
 use tokio::sync::mpsc as tokio_mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
@@ -1726,10 +1726,7 @@ impl NewsApp {
             ));
         }
 
-        stack(layers)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+        window_root(stack(layers).width(Length::Fill).height(Length::Fill)).into()
     }
 
     fn view_header(&self, compact: bool, dense: bool, fs: f32) -> Element<'_, Message> {

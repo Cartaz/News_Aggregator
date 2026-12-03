@@ -3630,7 +3630,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 [[package]]
 name = "suite-dbus"
 version = "0.1.0"
-source = "git+https://github.com/Cartaz/rust-suite-common.git?rev=d129b37d0992bb7d7abdcdf4407abf298c3537e9#d129b37d0992bb7d7abdcdf4407abf298c3537e9"
+source = "git+https://github.com/Cartaz/rust-suite-common.git?rev=40c2b99e82d7b14c03589b6e269d81bbbd69bb83#40c2b99e82d7b14c03589b6e269d81bbbd69bb83"
 dependencies = [
  "futures-util",
  "ksni",
@@ -3646,7 +3646,7 @@ dependencies = [
 [[package]]
 name = "suite-platform"
 version = "0.1.0"
-source = "git+https://github.com/Cartaz/rust-suite-common.git?rev=d129b37d0992bb7d7abdcdf4407abf298c3537e9#d129b37d0992bb7d7abdcdf4407abf298c3537e9"
+source = "git+https://github.com/Cartaz/rust-suite-common.git?rev=40c2b99e82d7b14c03589b6e269d81bbbd69bb83#40c2b99e82d7b14c03589b6e269d81bbbd69bb83"
 dependencies = [
  "jiff",
  "rustix 1.1.6",
@@ -3657,9 +3657,10 @@ dependencies = [
 [[package]]
 name = "suite-ui"
 version = "0.2.0"
-source = "git+https://github.com/Cartaz/rust-suite-common.git?rev=d129b37d0992bb7d7abdcdf4407abf298c3537e9#d129b37d0992bb7d7abdcdf4407abf298c3537e9"
+source = "git+https://github.com/Cartaz/rust-suite-common.git?rev=40c2b99e82d7b14c03589b6e269d81bbbd69bb83#40c2b99e82d7b14c03589b6e269d81bbbd69bb83"
 dependencies = [
  "iced",
+ "iced_tiny_skia",
  "tiny-skia",
 ]
 
