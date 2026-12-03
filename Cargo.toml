@@ -13,9 +13,9 @@ rust-version = "1.89"
 license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
-suite-platform = { git = "https://github.com/Cartaz/rust-suite-common.git", rev = "d129b37d0992bb7d7abdcdf4407abf298c3537e9" }
-suite-dbus = { git = "https://github.com/Cartaz/rust-suite-common.git", rev = "d129b37d0992bb7d7abdcdf4407abf298c3537e9" }
-suite-ui = { git = "https://github.com/Cartaz/rust-suite-common.git", rev = "d129b37d0992bb7d7abdcdf4407abf298c3537e9" }
+suite-platform = { git = "https://github.com/Cartaz/rust-suite-common.git", rev = "40c2b99e82d7b14c03589b6e269d81bbbd69bb83" }
+suite-dbus = { git = "https://github.com/Cartaz/rust-suite-common.git", rev = "40c2b99e82d7b14c03589b6e269d81bbbd69bb83" }
+suite-ui = { git = "https://github.com/Cartaz/rust-suite-common.git", rev = "40c2b99e82d7b14c03589b6e269d81bbbd69bb83" }
 
 na-core = { path = "crates/na-core" }
 na-infra = { path = "crates/na-infra" }
