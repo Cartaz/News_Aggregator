@@ -55,7 +55,7 @@ News_Aggregator/
 |---|---|
 | `NEWS_AGGREGATOR_LOG_LEVEL` | Livello del log: `ERROR`, `WARNING`, `INFO` (predefinito), `DEBUG`, `TRACE` |
 | `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME` | Cartelle di impostazioni, dati e log |
-| `TOKIO_WORKER_THREADS`, `RAYON_NUM_THREADS`, `MALLOC_ARENA_MAX` | Limiti di thread e memoria (predefinito `2`) |
+| `TOKIO_WORKER_THREADS`, `MALLOC_ARENA_MAX` | Limiti di thread e memoria (predefinito `2`) |
 
 Quasi tutte le impostazioni si modificano dall'applicazione. Solo in `settings.json`: `max_items_per_feed` (da `1` a `500`, predefinito `50`), il numero di articoli conservati per feed. Gli articoli più vecchi di 48 ore non vengono mostrati.
 

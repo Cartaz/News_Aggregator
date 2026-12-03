@@ -1,7 +1,7 @@
 //! News Aggregator — Native Rust Dark Neumorphism desktop application.
 //!
 //! Uses `iced::daemon` (`tiny-skia` on Wayland `wl_shm`) with bounded thread pools
-//! (`TOKIO_WORKER_THREADS=2`, `RAYON_NUM_THREADS=2`, `MALLOC_ARENA_MAX=2`) for
+//! (`TOKIO_WORKER_THREADS=2`, `MALLOC_ARENA_MAX=2`) for
 //! minimal idle PSS (<= 35 MiB open, <= 14 MiB hidden in system tray).
 
 mod app;
@@ -62,14 +62,11 @@ fn run_core_benchmark() {
 }
 
 fn main() -> ExitCode {
-    // Bound worker thread pools BEFORE iced/tokio/rayon initialize.
+    // Bound worker thread pools BEFORE iced and tokio initialize.
     // SAFETY: invoked at the very beginning of `main()` before spawning any threads.
     unsafe {
         if std::env::var_os("TOKIO_WORKER_THREADS").is_none() {
             std::env::set_var("TOKIO_WORKER_THREADS", "2");
-        }
-        if std::env::var_os("RAYON_NUM_THREADS").is_none() {
-            std::env::set_var("RAYON_NUM_THREADS", "2");
         }
         if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
             std::env::set_var("MALLOC_ARENA_MAX", "2");

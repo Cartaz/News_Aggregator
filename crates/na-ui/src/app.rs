@@ -3106,7 +3106,6 @@ type TrayReceiver = Mutex<Option<tokio_mpsc::UnboundedReceiver<TrayCommand>>>;
 
 fn tray_command_stream(source: &Source<TrayReceiver>) -> BoxStream<'static, Message> {
     let rx_slot = Arc::clone(&source.0);
-    // `subscription()` runs after every message: take the receiver only once polled.
     lazy_stream(move || {
         let rx = rx_slot.lock().ok().and_then(|mut g| g.take());
         stream::unfold(rx, |mut maybe_rx| async move {
@@ -3120,7 +3119,7 @@ fn tray_command_stream(source: &Source<TrayReceiver>) -> BoxStream<'static, Mess
     })
 }
 
-/// Build the stream on its first poll instead of when it is described.
+/// Build the stream on its first poll, inside the async runtime.
 fn lazy_stream(
     build: impl FnOnce() -> BoxStream<'static, Message> + Send + 'static,
 ) -> BoxStream<'static, Message> {
