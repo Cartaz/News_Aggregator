@@ -594,9 +594,10 @@ impl CoalesceFrame {
                     // faster than N repeated 2MB `clip_mask.clear()` passes.
                     k >= 2
                 } else {
-                    // Collapse fragmented large-area or high-count damage (drag, filter,
-                    // arrow nav), while keeping small localized updates (e.g. mark-read) intact.
-                    k >= 8 || (k >= 3 && area_frac > 0.25)
+                    // Collapse only heavily fragmented or near-full-screen damage
+                    // (drag, filter, scroll) so localized updates (select-article,
+                    // mark-selected-read) never spill full redraws onto the next buffer.
+                    k > 14 || (k >= 3 && area_frac > 0.80)
                 };
                 if coalesce {
                     self.marker_extent = (max_r.min(window.width), max_b.min(window.height));
