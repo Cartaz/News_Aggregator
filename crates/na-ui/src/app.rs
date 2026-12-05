@@ -92,7 +92,10 @@ pub enum ModalState {
     },
     LogViewer {
         path: String,
-        text: String,
+        raw_lines: Vec<String>,
+        wrapped_lines: Vec<String>,
+        scroll_y: f32,
+        viewport_h: f32,
     },
 }
 
@@ -141,7 +144,8 @@ pub enum Message {
     OpenRemoveFeed,
     OpenSettings,
     OpenLog,
-    LogLoaded(String, String),
+    LogLoaded(String, Vec<String>, Vec<String>),
+    LogScrolled(scrollable::Viewport),
     CloseModal,
 
     // Modal inputs & submits
@@ -1171,22 +1175,55 @@ impl NewsApp {
             }
             Message::OpenLog => {
                 let log_path = self.paths.log_file.clone();
+                let fs = self.font_scale();
+                let panel_w = (self.window_size.width - 80.0).clamp(320.0, 620.0);
+                let inner_w = (panel_w - 56.0 - 36.0).max(180.0);
+                let char_w = scaled_px(10.0, fs) * 0.62;
+                let max_cols = ((inner_w / char_w).floor() as usize).max(24);
                 self.modal_busy = false;
                 self.modal = Some(ModalState::LogViewer {
                     path: log_path.display().to_string(),
-                    text: "Caricamento log…".to_string(),
+                    raw_lines: Vec::new(),
+                    wrapped_lines: vec!["Caricamento log…".to_string()],
+                    scroll_y: 0.0,
+                    viewport_h: 420.0,
                 });
                 Task::perform(
                     async move {
                         let tail = read_log_tail(&log_path, 300);
-                        (tail.path, tail.lines.join("\n"))
+                        let wrapped = wrap_log_lines(&tail.lines, max_cols);
+                        (tail.path, tail.lines, wrapped)
                     },
-                    |(p, t)| Message::LogLoaded(p, t),
+                    |(p, raw, wrapped)| Message::LogLoaded(p, raw, wrapped),
                 )
             }
-            Message::LogLoaded(path, text) => {
-                if matches!(self.modal, Some(ModalState::LogViewer { .. })) {
-                    self.modal = Some(ModalState::LogViewer { path, text });
+            Message::LogLoaded(path, raw_lines, wrapped_lines) => {
+                if let Some(ModalState::LogViewer {
+                    viewport_h, ..
+                }) = self.modal
+                {
+                    self.modal = Some(ModalState::LogViewer {
+                        path,
+                        raw_lines,
+                        wrapped_lines,
+                        scroll_y: 0.0,
+                        viewport_h,
+                    });
+                }
+                Task::none()
+            }
+            Message::LogScrolled(vp) => {
+                if let Some(ModalState::LogViewer {
+                    scroll_y,
+                    viewport_h,
+                    ..
+                }) = &mut self.modal
+                {
+                    *scroll_y = vp.absolute_offset().y.max(0.0);
+                    let h = vp.bounds().height;
+                    if h > 50.0 {
+                        *viewport_h = h;
+                    }
                 }
                 Task::none()
             }
@@ -1429,7 +1466,7 @@ impl NewsApp {
 
             Message::CopyLog => {
                 let text = match &self.modal {
-                    Some(ModalState::LogViewer { text, .. }) => text.clone(),
+                    Some(ModalState::LogViewer { raw_lines, .. }) => raw_lines.join("\n"),
                     _ => return Task::none(),
                 };
                 let ok = arboard::Clipboard::new()
@@ -2980,63 +3017,105 @@ impl NewsApp {
                     .into(),
                 )
             }
-            ModalState::LogViewer { path, text: log_t } => (
-                "Diagnostica",
-                "Log applicazione",
-                column![
-                    text(path.clone())
-                        .size(scaled_px(10.0, fs))
-                        .color(TEXT_MUTED),
-                    neu_inset(
-                        scrollable(
-                            text(if log_t.is_empty() {
-                                "Il log è vuoto."
-                            } else {
-                                log_t.as_str()
-                            })
+            ModalState::LogViewer {
+                path,
+                wrapped_lines,
+                scroll_y,
+                viewport_h,
+                ..
+            } => {
+                let line_px = scaled_px(10.0, fs);
+                let line_h = (line_px * 1.4).ceil();
+                let log_body: Element<'a, Message> = if wrapped_lines.is_empty() {
+                    text("Il log è vuoto.")
+                        .size(line_px)
+                        .font(font_mono())
+                        .color(ThemeTokens::MUTED)
+                        .width(Length::Fill)
+                        .into()
+                } else {
+                    let total = wrapped_lines.len();
+                    let max_scroll = (total as f32 * line_h - *viewport_h).max(0.0);
+                    let clamped_y = scroll_y.clamp(0.0, max_scroll);
+                    let first = ((clamped_y / line_h).floor() as usize).saturating_sub(2);
+                    let visible = ((*viewport_h / line_h).ceil() as usize) + 5;
+                    let end = (first + visible).min(total);
+                    let start = first.min(end);
+
+                    let mut col = column![].spacing(0).width(Length::Fill);
+                    if start > 0 {
+                        col = col.push(Space::new().height(Length::Fixed(start as f32 * line_h)));
+                    }
+                    for line in &wrapped_lines[start..end] {
+                        col = col.push(
+                            container(
+                                text(line.as_str())
+                                    .size(line_px)
+                                    .wrapping(text::Wrapping::None)
+                                    .font(font_mono())
+                                    .color(ThemeTokens::MUTED),
+                            )
+                            .width(Length::Fill)
+                            .height(Length::Fixed(line_h))
+                            .align_y(Vertical::Center),
+                        );
+                    }
+                    let trailing = total.saturating_sub(end);
+                    if trailing > 0 {
+                        col = col.push(Space::new().height(Length::Fixed(trailing as f32 * line_h)));
+                    }
+                    col.into()
+                };
+
+                (
+                    "Diagnostica",
+                    "Log applicazione",
+                    column![
+                        text(path.clone())
                             .size(scaled_px(10.0, fs))
-                            .font(font_mono())
-                            .color(ThemeTokens::MUTED)
-                            .width(Length::Fill),
+                            .color(TEXT_MUTED),
+                        neu_inset(
+                            scrollable(log_body)
+                                .width(Length::Fill)
+                                .height(Length::Fill)
+                                .on_scroll(Message::LogScrolled)
+                                .style(styles::neu_scrollbar),
                         )
                         .width(Length::Fill)
                         .height(Length::Fill)
-                        .style(styles::neu_scrollbar),
-                    )
+                        .padding(12)
+                        .radius(ThemeTokens::CONTROL_RADIUS),
+                        row![
+                            Space::new().width(Length::Fill),
+                            neu_btn(
+                                "Copia",
+                                Length::Fixed(fit_text(100.0, fs)),
+                                38.0,
+                                14.0,
+                                scaled_px(12.0, fs),
+                                false,
+                                true,
+                                Some(Message::CopyLog),
+                            ),
+                            neu_btn(
+                                "Chiudi",
+                                Length::Fixed(fit_text(100.0, fs)),
+                                38.0,
+                                14.0,
+                                scaled_px(12.0, fs),
+                                false,
+                                true,
+                                Some(Message::CloseModal),
+                            ),
+                        ]
+                        .spacing(10),
+                    ]
+                    .spacing(10)
                     .width(Length::Fill)
                     .height(Length::Fill)
-                    .padding(12)
-                    .radius(ThemeTokens::CONTROL_RADIUS),
-                    row![
-                        Space::new().width(Length::Fill),
-                        neu_btn(
-                            "Copia",
-                            Length::Fixed(fit_text(100.0, fs)),
-                            38.0,
-                            14.0,
-                            scaled_px(12.0, fs),
-                            false,
-                            true,
-                            Some(Message::CopyLog),
-                        ),
-                        neu_btn(
-                            "Chiudi",
-                            Length::Fixed(fit_text(100.0, fs)),
-                            38.0,
-                            14.0,
-                            scaled_px(12.0, fs),
-                            false,
-                            true,
-                            Some(Message::CloseModal),
-                        ),
-                    ]
-                    .spacing(10),
-                ]
-                .spacing(10)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into(),
-            ),
+                    .into(),
+                )
+            }
         };
 
         modal_surface(
@@ -3049,6 +3128,31 @@ impl NewsApp {
             body,
         )
     }
+}
+
+/// Wrap raw log lines to at most `max_cols` characters per visual row so the
+/// log viewer can virtualize fixed-height monospace lines without losing text.
+fn wrap_log_lines(lines: &[String], max_cols: usize) -> Vec<String> {
+    let limit = max_cols.max(16);
+    let mut out = Vec::with_capacity(lines.len());
+    for line in lines {
+        if line.is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        let mut start = 0usize;
+        let mut count = 0usize;
+        for (idx, _) in line.char_indices() {
+            if count == limit {
+                out.push(line[start..idx].to_string());
+                start = idx;
+                count = 0;
+            }
+            count += 1;
+        }
+        out.push(line[start..].to_string());
+    }
+    out
 }
 
 /// Async stream awaiting POSIX `SIGTERM` and `SIGINT` without any polling timer.
