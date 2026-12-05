@@ -18,7 +18,7 @@ use iced::alignment::{Horizontal, Vertical};
 use iced::keyboard::{self, Key, Modifiers};
 use iced::widget::{
     self, Space, column, container, image as iced_image, mouse_area, operation, row, scrollable,
-    stack, text, text_input,
+    text, text_input,
 };
 use iced::{
     Alignment, Background, Border, Color, Element, Length, Size, Subscription, Task, event, window,
@@ -44,7 +44,7 @@ use na_infra::settings_store::SettingsManager;
 use na_infra::single_instance::{InstanceGuard, next_show_request};
 use na_infra::site_icon_service::SiteIconService;
 use suite_dbus::DesktopNotifier;
-use suite_ui::{ThemeTokens, neu_inset, neu_raised_soft, styles, window_root};
+use suite_ui::{ThemeTokens, neu_inset, neu_raised_soft, styles};
 use tokio::sync::mpsc as tokio_mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
@@ -52,8 +52,8 @@ use tracing::{error, info};
 use crate::icons::{APP_ICON_SVG, AccentIconCache, build_window_icon};
 use crate::widgets::{
     ACCENT_BORDER, ACCENT_LINE, TEXT_MUTED, divider_line, elide_right, fit_text, font_bold,
-    font_mono, font_regular, font_semibold, live_panel, modal_surface, neu_btn, neu_icon_btn,
-    neu_text_field, neu_toggle, scaled_px, toast_overlay,
+    font_mono, font_regular, font_semibold, live_panel, modal_host, modal_surface, neu_btn,
+    neu_icon_btn, neu_text_field, neu_toggle, scaled_px, toast_overlay,
 };
 
 /// Article row height at the default text size, without its divider.
@@ -1754,22 +1754,13 @@ impl NewsApp {
         .height(Length::Fill)
         .padding(shell_margin);
 
-        let mut layers: Vec<Element<'_, Message>> = vec![shell.into()];
+        let modal = self.modal.as_ref().map(|m| self.view_modal(m, fs));
+        let toast = self
+            .toast
+            .as_ref()
+            .map(|t| toast_overlay(&t.title, &t.message, t.is_error, fs));
 
-        if let Some(modal) = &self.modal {
-            layers.push(self.view_modal(modal, fs));
-        }
-
-        if let Some(toast) = &self.toast {
-            layers.push(toast_overlay(
-                &toast.title,
-                &toast.message,
-                toast.is_error,
-                fs,
-            ));
-        }
-
-        window_root(stack(layers).width(Length::Fill).height(Length::Fill)).into()
+        modal_host(shell, modal, toast, fs).into()
     }
 
     fn view_header(&self, compact: bool, dense: bool, fs: f32) -> Element<'_, Message> {

@@ -1,10 +1,23 @@
 //! Dark Neumorphism widgets shared by the application views.
 
+use std::cell::RefCell;
+
+use iced::advanced::graphics::damage;
+use iced::advanced::layout::{self, Layout};
+use iced::advanced::renderer;
+use iced::advanced::widget::operation::{Focusable, TextInput};
+use iced::advanced::widget::{Operation, Tree, tree};
+use iced::advanced::{Clipboard, Shell, Widget};
 use iced::alignment::{Horizontal, Vertical};
+use iced::keyboard::{self, Key, key::Named};
 use iced::widget::{
     self, Space, button, column, container, mouse_area, opaque, row, text, text_input,
 };
-use iced::{Alignment, Background, Border, Color, Element, Font, Length, Shadow, font};
+use iced::{
+    Alignment, Background, Border, Color, Element, Event, Font, Length, Point, Rectangle, Shadow,
+    Size, Vector, font, mouse,
+};
+use iced_tiny_skia::Layer;
 use na_core::constants::UIConstraints;
 use suite_ui::{
     NeuKind, NeuSurface, ThemeTokens, neu_inset, neu_raised_soft, neu_raised_strong, styles,
@@ -14,7 +27,9 @@ pub const TEXT_MUTED: Color = Color::from_rgb(90.0 / 255.0, 90.0 / 255.0, 90.0 /
 pub const LINE: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.04);
 pub const ACCENT_BORDER: Color = Color::from_rgba(1.0, 0.4, 0.0, 0.24);
 pub const ACCENT_LINE: Color = Color::from_rgba(1.0, 0.4, 0.0, 0.16);
-pub const MODAL_BACKDROP: Color = Color::from_rgba(0.0, 0.0, 0.0, 0.56);
+/// Opaque dark scrim behind centered modal dialogs so `tiny-skia` never pays for
+/// redrawing and alpha-blending the occluded shell behind the modal.
+pub const MODAL_BACKDROP: Color = Color::from_rgb(13.0 / 255.0, 13.0 / 255.0, 13.0 / 255.0);
 
 pub fn font_semibold() -> Font {
     Font {
@@ -502,9 +517,422 @@ fn char_width_ratio(c: char) -> f32 {
     }
 }
 
+/// Root layer container for `[shell, modal, toast]`.
+///
+/// - Preserves `shell`'s widget `Tree` state (scroll offsets, inputs) across modal open/close.
+/// - Skips laying out and drawing the occluded `shell` while an opaque modal is open.
+/// - Keeps a tight bottom-right toast layer slot so non-toast frames never run `clip_mask.clear()`
+///   for an empty fullscreen layer and toast show/hide only damages the corner card.
+/// - Coalesces fragmented multi-rect damage into 1 origin-anchored bounding rect using a single
+///   layer snapshot (replacing `suite_ui::window_root`), while preserving focused `text_input`
+///   shortcut capture.
+pub struct ModalHost<'a, Message> {
+    children: [Element<'a, Message>; 3],
+    has_modal: bool,
+    has_toast: bool,
+    toast_size: Size,
+}
+
+pub fn modal_host<'a, Message: 'a>(
+    shell: impl Into<Element<'a, Message>>,
+    modal: Option<Element<'a, Message>>,
+    toast: Option<Element<'a, Message>>,
+    font_scale: f32,
+) -> ModalHost<'a, Message> {
+    let has_modal = modal.is_some();
+    let has_toast = toast.is_some();
+    // Match `toast_overlay` dimensions + shadow/padding margin in bottom-right corner.
+    let toast_size = Size::new(
+        fit_text(330.0, font_scale) + 56.0,
+        fit_text(86.0, font_scale) + 56.0,
+    );
+    ModalHost {
+        children: [
+            shell.into(),
+            modal.unwrap_or_else(|| Space::new().into()),
+            toast.unwrap_or_else(|| Space::new().into()),
+        ],
+        has_modal,
+        has_toast,
+        toast_size,
+    }
+}
+
+#[derive(Default)]
+struct ModalHostState(RefCell<CoalesceFrame>);
+
+#[derive(Default)]
+struct CoalesceFrame {
+    layers: Vec<Layer>,
+    epoch: u32,
+    marker_extent: (f32, f32),
+}
+
+impl CoalesceFrame {
+    fn update(&mut self, layers: &[Layer], window: Rectangle, has_modal: bool) -> bool {
+        let should_coalesce = if self.layers.is_empty() {
+            false
+        } else {
+            let areas = damage::diff(&self.layers, layers, |l| vec![l.bounds], Layer::damage);
+            let grouped = damage::group(areas, window);
+            let k = grouped.len();
+            if k <= 1 {
+                false
+            } else {
+                let mut max_r = 0.0f32;
+                let mut max_b = 0.0f32;
+                let mut sum_area = 0.0f32;
+                for r in &grouped {
+                    max_r = max_r.max(r.x + r.width);
+                    max_b = max_b.max(r.y + r.height);
+                    sum_area += r.area();
+                }
+                let win_area = window.area().max(1.0);
+                let area_frac = sum_area / win_area;
+                let coalesce = if has_modal {
+                    // Without the occluded shell underneath, 1 coalesced modal rect is far
+                    // faster than N repeated 2MB `clip_mask.clear()` passes.
+                    k >= 2
+                } else {
+                    // Collapse fragmented large-area or high-count damage (drag, filter,
+                    // arrow nav), while keeping small localized updates (e.g. mark-read) intact.
+                    k >= 8 || (k >= 3 && area_frac > 0.25)
+                };
+                if coalesce {
+                    self.marker_extent = (max_r.min(window.width), max_b.min(window.height));
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+
+        self.layers.clear();
+        self.layers.extend_from_slice(layers);
+        should_coalesce
+    }
+
+    fn marker(&self, window: Rectangle) -> Rectangle {
+        let (rx, by) = self.marker_extent;
+        if rx <= 0.0 || by <= 0.0 {
+            return Rectangle::new(Point::new(-2.0, -2.0), Size::new(1.0, 1.0));
+        }
+        let nudge = 1.0 + (self.epoch % 4) as f32;
+        let half_w = (rx + nudge).min(window.width + nudge);
+        let half_h = (by + nudge).min(window.height + nudge);
+        Rectangle::new(
+            Point::new(-half_w, -half_h),
+            Size::new(2.0 * half_w, 2.0 * half_h),
+        )
+    }
+}
+
+/// Operation matching `suite_ui::WindowRoot` so a focused text input keeps
+/// keys it does not consume from firing global app shortcuts.
+#[derive(Default)]
+struct Typing {
+    in_text_input: bool,
+    found: bool,
+}
+
+impl Operation for Typing {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        operate(self);
+    }
+
+    fn text_input(&mut self, _: Option<&widget::Id>, _: Rectangle, _: &mut dyn TextInput) {
+        self.in_text_input = true;
+    }
+
+    fn focusable(&mut self, _: Option<&widget::Id>, _: Rectangle, state: &mut dyn Focusable) {
+        self.found |= std::mem::take(&mut self.in_text_input) && state.is_focused();
+    }
+}
+
+impl<Message> Widget<Message, iced::Theme, iced::Renderer> for ModalHost<'_, Message> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<ModalHostState>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(ModalHostState::default())
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        self.children.iter().map(Tree::new).collect()
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(&self.children);
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Fill)
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let size = limits.max();
+        let full = layout::Limits::new(Size::ZERO, size);
+        let active = if self.has_modal { 1 } else { 0 };
+        let shell_node = if active == 0 {
+            self.children[0]
+                .as_widget_mut()
+                .layout(&mut tree.children[0], renderer, &full)
+        } else {
+            layout::Node::new(size)
+        };
+        let modal_node = if active == 1 {
+            self.children[1]
+                .as_widget_mut()
+                .layout(&mut tree.children[1], renderer, &full)
+        } else {
+            layout::Node::new(Size::ZERO)
+        };
+        let toast_node = if self.has_toast {
+            self.children[2]
+                .as_widget_mut()
+                .layout(&mut tree.children[2], renderer, &full)
+        } else {
+            layout::Node::new(Size::ZERO)
+        };
+        layout::Node::with_children(size, vec![shell_node, modal_node, toast_node])
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        let active = if self.has_modal { 1 } else { 0 };
+        if let Some(child_layout) = layout.children().nth(active) {
+            self.children[active].as_widget_mut().operate(
+                &mut tree.children[active],
+                child_layout,
+                renderer,
+                operation,
+            );
+        }
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        let active = if self.has_modal { 1 } else { 0 };
+        if let Some(child_layout) = layout.children().nth(active) {
+            self.children[active].as_widget_mut().update(
+                &mut tree.children[active],
+                event,
+                child_layout,
+                cursor,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            );
+        }
+
+        if let Event::Keyboard(keyboard::Event::KeyPressed { key, .. }) = event
+            && !matches!(
+                key,
+                Key::Named(Named::Tab | Named::ArrowUp | Named::ArrowDown)
+            )
+            && !shell.is_event_captured()
+        {
+            let mut typing = Typing::default();
+            self.operate(tree, layout, renderer, &mut typing);
+            if typing.found {
+                shell.capture_event();
+            }
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        let active = if self.has_modal { 1 } else { 0 };
+        layout
+            .children()
+            .nth(active)
+            .map(|child_layout| {
+                self.children[active].as_widget().mouse_interaction(
+                    &tree.children[active],
+                    child_layout,
+                    cursor,
+                    viewport,
+                    renderer,
+                )
+            })
+            .unwrap_or_default()
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &iced::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        use iced::advanced::Renderer as _;
+
+        let mut layouts = layout.children();
+        let shell_layout = layouts.next();
+        let modal_layout = layouts.next();
+        let toast_layout = layouts.next();
+
+        if self.has_modal {
+            if let Some(ml) = modal_layout {
+                self.children[1].as_widget().draw(
+                    &tree.children[1],
+                    renderer,
+                    theme,
+                    style,
+                    ml,
+                    cursor,
+                    viewport,
+                );
+            }
+        } else if let Some(sl) = shell_layout {
+            self.children[0].as_widget().draw(
+                &tree.children[0],
+                renderer,
+                theme,
+                style,
+                sl,
+                cursor,
+                viewport,
+            );
+        }
+
+        // Tight bottom-right layer bounds for toast: when hidden, a 1x1 corner
+        // box avoids extra `clip_mask.clear()` passes on unrelated window damage;
+        // when shown, only the toast corner is invalidated.
+        let toast_bounds = if self.has_toast {
+            Rectangle::new(
+                Point::new(
+                    (viewport.x + viewport.width - self.toast_size.width).max(viewport.x),
+                    (viewport.y + viewport.height - self.toast_size.height).max(viewport.y),
+                ),
+                Size::new(
+                    self.toast_size.width.min(viewport.width),
+                    self.toast_size.height.min(viewport.height),
+                ),
+            )
+        } else {
+            Rectangle::new(
+                Point::new(
+                    (viewport.x + viewport.width - 1.0).max(viewport.x),
+                    (viewport.y + viewport.height - 1.0).max(viewport.y),
+                ),
+                Size::new(1.0, 1.0),
+            )
+        };
+        renderer.with_layer(toast_bounds, |renderer| {
+            if self.has_toast
+                && let Some(tl) = toast_layout
+            {
+                self.children[2].as_widget().draw(
+                    &tree.children[2],
+                    renderer,
+                    theme,
+                    style,
+                    tl,
+                    cursor,
+                    viewport,
+                );
+            }
+        });
+
+        let mut state = tree
+            .state
+            .downcast_ref::<ModalHostState>()
+            .0
+            .borrow_mut();
+        if state.update(renderer.layers(), *viewport, self.has_modal) {
+            state.epoch = state.epoch.wrapping_add(1);
+        }
+        renderer.with_layer(state.marker(*viewport), |_| {});
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<iced::advanced::overlay::Element<'b, Message, iced::Theme, iced::Renderer>> {
+        let active = if self.has_modal { 1 } else { 0 };
+        let child_layout = layout.children().nth(active)?;
+        self.children[active].as_widget_mut().overlay(
+            &mut tree.children[active],
+            child_layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+}
+
+impl<'a, Message: 'a> From<ModalHost<'a, Message>> for Element<'a, Message> {
+    fn from(host: ModalHost<'a, Message>) -> Self {
+        Self::new(host)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{elide_right, fit_text};
+    use super::{CoalesceFrame, elide_right, fit_text};
+    use iced::advanced::graphics::damage;
+    use iced::{Point, Rectangle, Size};
+
+    #[test]
+    fn coalesced_marker_folds_modal_rects_into_one_tight_region() {
+        let window = Rectangle::with_size(Size::new(1920.0, 1052.0));
+        let mut frame = CoalesceFrame {
+            marker_extent: (1270.0, 851.0),
+            ..Default::default()
+        };
+        let before = frame.marker(window);
+        frame.epoch += 1;
+        let after = frame.marker(window);
+        assert_ne!(before, after);
+        let modal_rects = (0..10).map(|i| {
+            Rectangle::new(
+                Point::new(
+                    680.0 + (i % 5) as f32 * 110.0,
+                    260.0 + (i / 5) as f32 * 120.0,
+                ),
+                Size::new(80.0, 34.0),
+            )
+        });
+        let grouped = damage::group(modal_rects.chain([before, after]).collect(), window);
+        assert_eq!(grouped.len(), 1);
+        assert!(grouped[0].width <= 1276.0);
+        assert!(grouped[0].height <= 857.0);
+    }
 
     #[test]
     fn boxes_grow_only_with_the_chosen_text_size() {
