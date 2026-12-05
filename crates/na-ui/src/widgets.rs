@@ -271,6 +271,50 @@ pub fn neu_text_field<'a, Message: Clone + 'a>(
     .into()
 }
 
+/// Panel surface that renders full Gaussian SDF shadows at rest, and a zero-allocation
+/// vector bevel during active sidebar dragging or live window resizing so intermediate
+/// dimensions never thrash `SHADOW_CACHE` or bloat RSS with throwaway shadow bitmaps.
+pub fn live_panel<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    strong: bool,
+    live_resizing: bool,
+    width: Length,
+    height: Length,
+    padding: impl Into<iced::Padding>,
+    radius: f32,
+) -> Element<'a, Message> {
+    if live_resizing {
+        container(content)
+            .width(width)
+            .height(height)
+            .padding(padding)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(ThemeTokens::SURFACE)),
+                border: Border {
+                    color: ThemeTokens::DIVIDER,
+                    width: 1.0,
+                    radius: radius.into(),
+                },
+                ..Default::default()
+            })
+            .into()
+    } else if strong {
+        neu_raised_strong(content)
+            .width(width)
+            .height(height)
+            .padding(padding)
+            .radius(radius)
+            .into()
+    } else {
+        neu_raised_soft(content)
+            .width(width)
+            .height(height)
+            .padding(padding)
+            .radius(radius)
+            .into()
+    }
+}
+
 /// Horizontal 1px subtle divider matching `Theme.line`.
 pub fn divider_line<'a, Message: 'a>(visible: bool) -> Element<'a, Message> {
     let color = if visible { LINE } else { Color::TRANSPARENT };

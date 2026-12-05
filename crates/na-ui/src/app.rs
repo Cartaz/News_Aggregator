@@ -44,7 +44,7 @@ use na_infra::settings_store::SettingsManager;
 use na_infra::single_instance::{InstanceGuard, next_show_request};
 use na_infra::site_icon_service::SiteIconService;
 use suite_dbus::DesktopNotifier;
-use suite_ui::{ThemeTokens, neu_inset, neu_raised_soft, neu_raised_strong, styles, window_root};
+use suite_ui::{ThemeTokens, neu_inset, neu_raised_soft, styles, window_root};
 use tokio::sync::mpsc as tokio_mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
@@ -52,8 +52,8 @@ use tracing::{error, info};
 use crate::icons::{APP_ICON_SVG, AccentIconCache, build_window_icon};
 use crate::widgets::{
     ACCENT_BORDER, ACCENT_LINE, TEXT_MUTED, divider_line, elide_right, fit_text, font_bold,
-    font_mono, font_regular, font_semibold, modal_surface, neu_btn, neu_icon_btn, neu_text_field,
-    neu_toggle, scaled_px, toast_overlay,
+    font_mono, font_regular, font_semibold, live_panel, modal_surface, neu_btn, neu_icon_btn,
+    neu_text_field, neu_toggle, scaled_px, toast_overlay,
 };
 
 /// Article row height at the default text size, without its divider.
@@ -410,6 +410,12 @@ impl NewsApp {
 
     fn dense_layout(&self) -> bool {
         self.window_size.width < 1020.0
+    }
+
+    /// True while the user is actively dragging the sidebar splitter or resizing
+    /// the window (settled 250ms after the last resize event).
+    fn live_resizing(&self) -> bool {
+        self.sidebar_dragging || self.resize_anchor_row.is_some()
     }
 
     fn effective_sidebar_width(&self) -> f32 {
@@ -1973,17 +1979,20 @@ impl NewsApp {
         }
 
         let height = fit_text(76.0, fs);
-        neu_raised_strong(header_col)
-            .width(Length::Fill)
-            .height(Length::Fixed(height))
-            .padding(iced::Padding {
+        live_panel(
+            header_col,
+            true,
+            self.live_resizing(),
+            Length::Fill,
+            Length::Fixed(height),
+            iced::Padding {
                 top: 12.0 + (height - 76.0) / 2.0,
                 right: if compact { 14.0 } else { 18.0 },
                 bottom: 6.0,
                 left: if compact { 16.0 } else { 20.0 },
-            })
-            .radius(ThemeTokens::CARD_RADIUS)
-            .into()
+            },
+            ThemeTokens::CARD_RADIUS,
+        )
     }
 
     fn view_sidebar(&self, compact: bool, fs: f32) -> Element<'_, Message> {
@@ -2219,12 +2228,15 @@ impl NewsApp {
             panel_col = panel_col.push(inspector);
         }
 
-        neu_raised_strong(panel_col)
-            .width(Length::Fixed(sidebar_w))
-            .height(Length::Fill)
-            .padding(pad)
-            .radius(ThemeTokens::PANEL_RADIUS)
-            .into()
+        live_panel(
+            panel_col,
+            true,
+            self.live_resizing(),
+            Length::Fixed(sidebar_w),
+            Length::Fill,
+            pad,
+            ThemeTokens::PANEL_RADIUS,
+        )
     }
 
     fn view_sidebar_separator(&self) -> Element<'_, Message> {
@@ -2305,11 +2317,15 @@ impl NewsApp {
         }
         sub_row = sub_row.push(neu_toggle(self.unread_only, Message::ToggleUnreadOnly));
 
-        let sub_header = neu_raised_soft(sub_row)
-            .width(Length::Fill)
-            .height(Length::Fixed((70.0 * fs.max(1.0)).round()))
-            .padding([8, 18])
-            .radius(ThemeTokens::CARD_RADIUS);
+        let sub_header = live_panel(
+            sub_row,
+            false,
+            self.live_resizing(),
+            Length::Fill,
+            Length::Fixed((70.0 * fs.max(1.0)).round()),
+            [8, 18],
+            ThemeTokens::CARD_RADIUS,
+        );
 
         // Compute responsive article list panel width
         let shell_margin = if compact { 14.0 } else { 20.0 };
@@ -2527,12 +2543,15 @@ impl NewsApp {
                 .into()
         };
 
-        neu_raised_strong(body)
-            .width(Length::Fixed(list_w))
-            .height(Length::Fill)
-            .padding(pad)
-            .radius(ThemeTokens::PANEL_RADIUS)
-            .into()
+        live_panel(
+            body,
+            true,
+            self.live_resizing(),
+            Length::Fixed(list_w),
+            Length::Fill,
+            pad,
+            ThemeTokens::PANEL_RADIUS,
+        )
     }
 
     fn view_detail_panel(&self, compact: bool, panel_w: f32, fs: f32) -> Element<'_, Message> {
@@ -2673,12 +2692,15 @@ impl NewsApp {
             .into()
         };
 
-        neu_raised_strong(body)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .padding(pad)
-            .radius(ThemeTokens::PANEL_RADIUS)
-            .into()
+        live_panel(
+            body,
+            true,
+            self.live_resizing(),
+            Length::Fill,
+            Length::Fill,
+            pad,
+            ThemeTokens::PANEL_RADIUS,
+        )
     }
 
     fn view_modal<'a>(&'a self, modal: &'a ModalState, fs: f32) -> Element<'a, Message> {
