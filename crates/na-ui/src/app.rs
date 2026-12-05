@@ -415,10 +415,11 @@ impl NewsApp {
         self.window_size.width < 1020.0
     }
 
-    /// True while the user is actively dragging the sidebar splitter or resizing
-    /// the window (settled 250ms after the last resize event).
+    /// True while outer shell panels should use a lightweight vector bevel instead of
+    /// full Gaussian SDF shadow bitmaps: during active sidebar drag, live window resize,
+    /// or while a translucent modal scrim dims the shell behind a dialog.
     fn live_resizing(&self) -> bool {
-        self.sidebar_dragging || self.resize_anchor_row.is_some()
+        self.sidebar_dragging || self.resize_anchor_row.is_some() || self.modal.is_some()
     }
 
     fn effective_sidebar_width(&self) -> f32 {

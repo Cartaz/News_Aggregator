@@ -27,9 +27,10 @@ pub const TEXT_MUTED: Color = Color::from_rgb(90.0 / 255.0, 90.0 / 255.0, 90.0 /
 pub const LINE: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.04);
 pub const ACCENT_BORDER: Color = Color::from_rgba(1.0, 0.4, 0.0, 0.24);
 pub const ACCENT_LINE: Color = Color::from_rgba(1.0, 0.4, 0.0, 0.16);
-/// Opaque dark scrim behind centered modal dialogs so `tiny-skia` never pays for
-/// redrawing and alpha-blending the occluded shell behind the modal.
-pub const MODAL_BACKDROP: Color = Color::from_rgb(13.0 / 255.0, 13.0 / 255.0, 13.0 / 255.0);
+/// Translucent dark scrim behind centered modal dialogs. Rendered by `ModalHost`
+/// as 4 hollow edge quads around the opaque modal panel interior so `tiny-skia`
+/// skips ~358k occluded pixels per frame at 1080p.
+pub const MODAL_BACKDROP: Color = Color::from_rgba(0.0, 0.0, 0.0, 0.56);
 
 pub fn font_semibold() -> Font {
     Font {
@@ -286,9 +287,180 @@ pub fn neu_text_field<'a, Message: Clone + 'a>(
     .into()
 }
 
+/// Lightweight vector-bevel panel matching `NeuSurface`'s exact `Tree` shape
+/// (`tag = content.tag()`, `children = [Tree::new(&content)]`) so toggling between
+/// `NeuSurface` and `FlatPanel` preserves all child widget state (scroll offsets,
+/// focused inputs, and `cosmic-text` paragraph caches).
+struct FlatPanel<'a, Message> {
+    content: Element<'a, Message>,
+    width: Length,
+    height: Length,
+    padding: iced::Padding,
+    radius: f32,
+}
+
+impl<Message> Widget<Message, iced::Theme, iced::Renderer> for FlatPanel<'_, Message> {
+    fn tag(&self) -> tree::Tag {
+        self.content.as_widget().tag()
+    }
+
+    fn state(&self) -> tree::State {
+        self.content.as_widget().state()
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(self.width, self.height)
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        layout::padded(limits, self.width, self.height, self.padding, |inner| {
+            self.content
+                .as_widget_mut()
+                .layout(&mut tree.children[0], renderer, inner)
+        })
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        if let Some(child_layout) = layout.children().next() {
+            self.content.as_widget_mut().operate(
+                &mut tree.children[0],
+                child_layout,
+                renderer,
+                operation,
+            );
+        }
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        if let Some(child_layout) = layout.children().next() {
+            self.content.as_widget_mut().update(
+                &mut tree.children[0],
+                event,
+                child_layout,
+                cursor,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            );
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        layout
+            .children()
+            .next()
+            .map(|child_layout| {
+                self.content.as_widget().mouse_interaction(
+                    &tree.children[0],
+                    child_layout,
+                    cursor,
+                    viewport,
+                    renderer,
+                )
+            })
+            .unwrap_or_default()
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &iced::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        use iced::advanced::Renderer as _;
+
+        renderer.fill_quad(
+            renderer::Quad {
+                bounds: layout.bounds(),
+                border: Border {
+                    color: ThemeTokens::DIVIDER,
+                    width: 1.0,
+                    radius: self.radius.into(),
+                },
+                shadow: Shadow::default(),
+                snap: false,
+            },
+            Background::Color(ThemeTokens::SURFACE),
+        );
+
+        if let Some(child_layout) = layout.children().next() {
+            self.content.as_widget().draw(
+                &tree.children[0],
+                renderer,
+                theme,
+                style,
+                child_layout,
+                cursor,
+                viewport,
+            );
+        }
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<iced::advanced::overlay::Element<'b, Message, iced::Theme, iced::Renderer>> {
+        let child_layout = layout.children().next()?;
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            child_layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+}
+
 /// Panel surface that renders full Gaussian SDF shadows at rest, and a zero-allocation
-/// vector bevel during active sidebar dragging or live window resizing so intermediate
-/// dimensions never thrash `SHADOW_CACHE` or bloat RSS with throwaway shadow bitmaps.
+/// vector bevel (`FlatPanel`) during active sidebar dragging, live window resizing, or
+/// behind a translucent modal scrim so intermediate frames never thrash `SHADOW_CACHE`
+/// or pay for 5 dimmed full-height shadow blits — while preserving 100% of child `Tree`
+/// state across toggles.
 pub fn live_panel<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     strong: bool,
@@ -299,20 +471,13 @@ pub fn live_panel<'a, Message: 'a>(
     radius: f32,
 ) -> Element<'a, Message> {
     if live_resizing {
-        container(content)
-            .width(width)
-            .height(height)
-            .padding(padding)
-            .style(move |_| container::Style {
-                background: Some(Background::Color(ThemeTokens::SURFACE)),
-                border: Border {
-                    color: ThemeTokens::DIVIDER,
-                    width: 1.0,
-                    radius: radius.into(),
-                },
-                ..Default::default()
-            })
-            .into()
+        Element::new(FlatPanel {
+            content: content.into(),
+            width,
+            height,
+            padding: padding.into(),
+            radius,
+        })
     } else if strong {
         neu_raised_strong(content)
             .width(width)
@@ -343,7 +508,11 @@ pub fn divider_line<'a, Message: 'a>(visible: bool) -> Element<'a, Message> {
         .into()
 }
 
-/// Modal backdrop + centered dark neumorphic dialog.
+/// Centered dark neumorphic modal dialog.
+///
+/// The translucent `MODAL_BACKDROP` scrim around the dialog is painted by
+/// `ModalHost` as 4 hollow edge quads around the opaque panel core so clicks
+/// inside the dialog never trigger fullscreen scrim alpha-blending.
 pub fn modal_surface<'a, Message: Clone + 'a>(
     eyebrow: &str,
     title: &str,
@@ -398,11 +567,7 @@ pub fn modal_surface<'a, Message: Clone + 'a>(
             .width(Length::Fill)
             .height(Length::Fill)
             .align_x(Horizontal::Center)
-            .align_y(Vertical::Center)
-            .style(|_| container::Style {
-                background: Some(Background::Color(MODAL_BACKDROP)),
-                ..Default::default()
-            }),
+            .align_y(Vertical::Center),
     )
     .on_press(close_msg)
     .into()
@@ -520,7 +685,9 @@ fn char_width_ratio(c: char) -> f32 {
 /// Root layer container for `[shell, modal, toast]`.
 ///
 /// - Preserves `shell`'s widget `Tree` state (scroll offsets, inputs) across modal open/close.
-/// - Skips laying out and drawing the occluded `shell` while an opaque modal is open.
+/// - Paints the translucent `MODAL_BACKDROP` scrim as 4 hollow edge quads around the opaque
+///   modal panel interior so `tiny-skia` skips occluded pixels and zero scrim pixels are
+///   touched on interactions inside the dialog.
 /// - Keeps a tight bottom-right toast layer slot so non-toast frames never run `clip_mask.clear()`
 ///   for an empty fullscreen layer and toast show/hide only damages the corner card.
 /// - Coalesces fragmented multi-rect damage into 1 origin-anchored bounding rect using a single
@@ -566,10 +733,52 @@ struct CoalesceFrame {
     layers: Vec<Layer>,
     epoch: u32,
     marker_extent: (f32, f32),
+    prev_has_modal: bool,
+}
+
+/// Centered modal panel outer bounds matching `modal_surface`.
+fn modal_panel_bounds(window: Rectangle) -> Rectangle {
+    let pw = (window.width - 80.0).clamp(320.0, 620.0);
+    let ph = (window.height - 80.0).clamp(300.0, 650.0);
+    Rectangle::new(
+        Point::new(
+            window.x + ((window.width - pw) * 0.5).floor(),
+            window.y + ((window.height - ph) * 0.5).floor(),
+        ),
+        Size::new(pw, ph),
+    )
 }
 
 impl CoalesceFrame {
     fn update(&mut self, layers: &[Layer], window: Rectangle, has_modal: bool) -> bool {
+        let was_modal = self.prev_has_modal;
+        self.prev_has_modal = has_modal;
+
+        if has_modal && !was_modal {
+            // Opening a modal: emit a full-viewport origin-anchored marker (`center = (0, 0)`)
+            // and bump `epoch` so:
+            // - Double-buffered close->reopen collapses N fragmented rects into 1 pass.
+            // - The next frame (`T + 1`, updating the 2nd swapchain buffer) AND subsequent
+            //   `CloseModal` frames (`Tiny` vs `Full(epoch)`) automatically fold all shell
+            //   shadow/scrim diffs into 1 single fullscreen pass.
+            self.marker_extent = (window.width, window.height);
+            self.layers.clear();
+            self.layers.extend_from_slice(layers);
+            return true;
+        }
+
+        if !has_modal && was_modal {
+            // Closing a modal: return to resting `Tiny` marker. Because both `T - 1` and
+            // `T - 2` (or `T - 1` alone for 1-frame modals) held `Full(epoch)` with center
+            // `(0, 0)`, `damage::diff` emits that `Full(epoch)` rect on `T` and `T + 1`
+            // (merging all restored shell shadow diffs into 1 pass), while `T + 2` onward
+            // sees `Tiny == Tiny` with zero marker spill.
+            self.marker_extent = (0.0, 0.0);
+            self.layers.clear();
+            self.layers.extend_from_slice(layers);
+            return false;
+        }
+
         let should_coalesce = if self.layers.is_empty() {
             false
         } else {
@@ -578,6 +787,16 @@ impl CoalesceFrame {
             let k = grouped.len();
             if k <= 1 {
                 false
+            } else if has_modal {
+                // While a modal remains open, keep `marker_extent = (window.width, window.height)`
+                // invariant so `CloseModal` always diffs against `Full(epoch)`. Only bump
+                // `epoch` when an in-modal update fragments into >= 4 rects.
+                if k >= 4 {
+                    self.marker_extent = (window.width, window.height);
+                    true
+                } else {
+                    false
+                }
             } else {
                 let mut max_r = 0.0f32;
                 let mut max_b = 0.0f32;
@@ -589,17 +808,10 @@ impl CoalesceFrame {
                 }
                 let win_area = window.area().max(1.0);
                 let area_frac = sum_area / win_area;
-                let coalesce = if has_modal {
-                    // Without the occluded shell underneath, 1 coalesced modal rect is far
-                    // faster than N repeated 2MB `clip_mask.clear()` passes.
-                    k >= 2
-                } else {
-                    // Collapse only heavily fragmented or near-full-screen damage
-                    // (drag, filter, scroll) so localized updates (select-article,
-                    // mark-selected-read) never spill full redraws onto the next buffer.
-                    k > 14 || (k >= 3 && area_frac > 0.80)
-                };
-                if coalesce {
+                // Collapse only heavily fragmented or near-full-screen damage
+                // (drag, filter, scroll) so localized updates (select-article,
+                // mark-selected-read) never spill full redraws onto the next buffer.
+                if k > 14 || (k >= 3 && area_frac > 0.80) {
                     self.marker_extent = (max_r.min(window.width), max_b.min(window.height));
                     true
                 } else {
@@ -679,15 +891,10 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for ModalHost<'_, Mes
     ) -> layout::Node {
         let size = limits.max();
         let full = layout::Limits::new(Size::ZERO, size);
-        let active = if self.has_modal { 1 } else { 0 };
-        let shell_node = if active == 0 {
-            self.children[0]
-                .as_widget_mut()
-                .layout(&mut tree.children[0], renderer, &full)
-        } else {
-            layout::Node::new(size)
-        };
-        let modal_node = if active == 1 {
+        let shell_node = self.children[0]
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, &full);
+        let modal_node = if self.has_modal {
             self.children[1]
                 .as_widget_mut()
                 .layout(&mut tree.children[1], renderer, &full)
@@ -803,19 +1010,7 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for ModalHost<'_, Mes
         let modal_layout = layouts.next();
         let toast_layout = layouts.next();
 
-        if self.has_modal {
-            if let Some(ml) = modal_layout {
-                self.children[1].as_widget().draw(
-                    &tree.children[1],
-                    renderer,
-                    theme,
-                    style,
-                    ml,
-                    cursor,
-                    viewport,
-                );
-            }
-        } else if let Some(sl) = shell_layout {
+        if let Some(sl) = shell_layout {
             self.children[0].as_widget().draw(
                 &tree.children[0],
                 renderer,
@@ -825,6 +1020,74 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for ModalHost<'_, Mes
                 cursor,
                 viewport,
             );
+        }
+
+        if self.has_modal {
+            let pb = modal_panel_bounds(*viewport);
+            let inset = ThemeTokens::PANEL_RADIUS + 2.0;
+            let ix = (pb.x + inset).ceil();
+            let iy = (pb.y + inset).ceil();
+            let ir = (pb.x + pb.width - inset).floor();
+            let ib = (pb.y + pb.height - inset).floor();
+            let scrim = Background::Color(MODAL_BACKDROP);
+            let fill_strip = |r: &mut iced::Renderer, bounds: Rectangle| {
+                if bounds.width > 0.0 && bounds.height > 0.0 {
+                    r.fill_quad(
+                        renderer::Quad {
+                            bounds,
+                            border: Border::default(),
+                            shadow: Shadow::default(),
+                            snap: false,
+                        },
+                        scrim,
+                    );
+                }
+            };
+
+            renderer.with_layer(*viewport, |renderer| {
+                // 4 hollow scrim strips around the opaque modal panel interior so
+                // tiny-skia skips ~358k occluded pixels on open and 0 scrim pixels
+                // on clicks/typing inside the dialog.
+                fill_strip(
+                    renderer,
+                    Rectangle::new(
+                        Point::new(viewport.x, viewport.y),
+                        Size::new(viewport.width, iy - viewport.y),
+                    ),
+                );
+                fill_strip(
+                    renderer,
+                    Rectangle::new(
+                        Point::new(viewport.x, ib),
+                        Size::new(viewport.width, viewport.y + viewport.height - ib),
+                    ),
+                );
+                fill_strip(
+                    renderer,
+                    Rectangle::new(
+                        Point::new(viewport.x, iy),
+                        Size::new(ix - viewport.x, ib - iy),
+                    ),
+                );
+                fill_strip(
+                    renderer,
+                    Rectangle::new(
+                        Point::new(ir, iy),
+                        Size::new(viewport.x + viewport.width - ir, ib - iy),
+                    ),
+                );
+                if let Some(ml) = modal_layout {
+                    self.children[1].as_widget().draw(
+                        &tree.children[1],
+                        renderer,
+                        theme,
+                        style,
+                        ml,
+                        cursor,
+                        viewport,
+                    );
+                }
+            });
         }
 
         // Tight bottom-right layer bounds for toast: when hidden, a 1x1 corner
@@ -908,6 +1171,58 @@ mod tests {
     use super::{CoalesceFrame, elide_right, fit_text};
     use iced::advanced::graphics::damage;
     use iced::{Point, Rectangle, Size};
+
+    #[test]
+    fn live_panel_preserves_child_tree_state_across_shadow_toggle() {
+        use super::live_panel;
+        use iced::advanced::widget::Tree;
+        use iced::widget::text_input;
+        use iced::Length;
+
+        let initial: iced::Element<'_, ()> = live_panel(
+            text_input("placeholder", "hello"),
+            true,
+            false,
+            Length::Fill,
+            Length::Fill,
+            12,
+            14.0,
+        );
+        let mut tree = Tree::new(&initial);
+        assert_eq!(tree.children.len(), 1);
+        let inner_tag_before = tree.children[0].tag;
+
+        // Mutate inner state pointer via custom state box in a child check:
+        // Replace child's state with a sentinel via a stateful wrapper test.
+        let toggled_on: iced::Element<'_, ()> = live_panel(
+            text_input("placeholder", "hello"),
+            true,
+            true,
+            Length::Fill,
+            Length::Fill,
+            12,
+            14.0,
+        );
+        let old_ptr = &tree.children[0] as *const Tree;
+        tree.diff(&toggled_on);
+        assert_eq!(tree.children.len(), 1);
+        assert_eq!(tree.children[0].tag, inner_tag_before);
+        assert_eq!(&tree.children[0] as *const Tree, old_ptr);
+
+        let toggled_off: iced::Element<'_, ()> = live_panel(
+            text_input("placeholder", "hello"),
+            true,
+            false,
+            Length::Fill,
+            Length::Fill,
+            12,
+            14.0,
+        );
+        tree.diff(&toggled_off);
+        assert_eq!(tree.children.len(), 1);
+        assert_eq!(tree.children[0].tag, inner_tag_before);
+        assert_eq!(&tree.children[0] as *const Tree, old_ptr);
+    }
 
     #[test]
     fn coalesced_marker_folds_modal_rects_into_one_tight_region() {
