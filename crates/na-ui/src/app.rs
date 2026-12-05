@@ -170,6 +170,9 @@ pub enum Message {
     SettingsScaleDelta(f64),
     SubmitSettings,
     SettingsSaved(Result<Settings, String>),
+    UnreadFilterSaved(bool, Result<Settings, String>),
+    SidebarWidthSaved(Result<Settings, String>),
+    GeometrySaved(Result<Settings, String>),
 
     CopyLog,
 
@@ -757,6 +760,37 @@ impl NewsApp {
         )
     }
 
+    fn persist_geometry_async(&mut self) -> Task<Message> {
+        let w = (self.window_size.width.round() as i32).clamp(
+            UIConstraints::WINDOW_MIN_WIDTH,
+            UIConstraints::WINDOW_MAX_DIMENSION,
+        );
+        let h = (self.window_size.height.round() as i32).clamp(
+            UIConstraints::WINDOW_MIN_HEIGHT,
+            UIConstraints::WINDOW_MAX_DIMENSION,
+        );
+        if w == self.settings.window_width && h == self.settings.window_height {
+            return Task::none();
+        }
+        self.settings.window_width = w;
+        self.settings.window_height = h;
+        let mgr = Arc::clone(&self.settings_mgr);
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    mgr.update(|s| {
+                        s.window_width = w;
+                        s.window_height = h;
+                    })
+                    .map_err(|e| e.to_string())
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()))
+            },
+            Message::GeometrySaved,
+        )
+    }
+
     fn persist_geometry_now(&mut self) {
         let w = (self.window_size.width.round() as i32).clamp(
             UIConstraints::WINDOW_MIN_WIDTH,
@@ -836,7 +870,7 @@ impl NewsApp {
                     self.resize_anchor_row = None;
                 }
                 if gen_id == self.geometry_gen && !self.shutting_down {
-                    self.persist_geometry_now();
+                    return self.persist_geometry_async();
                 }
                 Task::none()
             }
@@ -915,14 +949,22 @@ impl NewsApp {
                         UIConstraints::SOURCE_LIST_MIN_WIDTH,
                         UIConstraints::SOURCE_LIST_MAX_WIDTH,
                     );
-                    if let Err(err) = self.settings_mgr.update(|s| s.source_split_width = w) {
-                        return self.show_toast(
-                            "Larghezza sidebar non salvata",
-                            err.to_string(),
-                            true,
-                        );
+                    if w == self.settings.source_split_width {
+                        return Task::none();
                     }
                     self.settings.source_split_width = w;
+                    let mgr = Arc::clone(&self.settings_mgr);
+                    return Task::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                mgr.update(|s| s.source_split_width = w)
+                                    .map_err(|e| e.to_string())
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(e.to_string()))
+                        },
+                        Message::SidebarWidthSaved,
+                    );
                 }
                 Task::none()
             }
@@ -932,10 +974,22 @@ impl NewsApp {
                     .resized_sidebar(self.sidebar_width, delta as f32)
                     .round() as i32;
                 self.sidebar_width = w as f32;
-                if let Ok(updated) = self.settings_mgr.update(|s| s.source_split_width = w) {
-                    self.settings = updated;
+                if w == self.settings.source_split_width {
+                    return Task::none();
                 }
-                Task::none()
+                self.settings.source_split_width = w;
+                let mgr = Arc::clone(&self.settings_mgr);
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            mgr.update(|s| s.source_split_width = w)
+                                .map_err(|e| e.to_string())
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()))
+                    },
+                    Message::SidebarWidthSaved,
+                )
             }
 
             Message::SelectSource(idx) => {
@@ -1006,26 +1060,26 @@ impl NewsApp {
             }
 
             Message::ToggleUnreadOnly => {
-                let next = !self.unread_only;
+                let prev = self.unread_only;
+                let next = !prev;
                 self.unread_only = next;
+                self.settings.show_unread_only = next;
                 self.apply_article_filter();
                 self.restore_selected_article();
                 let scroll_task = self.reset_article_scroll();
-                match self.settings_mgr.update(|s| s.show_unread_only = next) {
-                    Ok(updated) => {
-                        self.settings = updated;
-                        scroll_task
-                    }
-                    Err(err) => {
-                        self.unread_only = self.settings.show_unread_only;
-                        self.apply_article_filter();
-                        self.restore_selected_article();
-                        Task::batch([
-                            scroll_task,
-                            self.show_toast("Filtro non salvato", err.to_string(), true),
-                        ])
-                    }
-                }
+                let mgr = Arc::clone(&self.settings_mgr);
+                let save_task = Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            mgr.update(|s| s.show_unread_only = next)
+                                .map_err(|e| e.to_string())
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()))
+                    },
+                    move |res| Message::UnreadFilterSaved(prev, res),
+                );
+                Task::batch([scroll_task, save_task])
             }
 
             Message::OpenSelectedArticle => {
@@ -1468,6 +1522,32 @@ impl NewsApp {
                     }
                     Err(err) => self.show_toast("Impostazioni non salvate", err, true),
                 }
+            }
+            Message::UnreadFilterSaved(prev, res) => match res {
+                Ok(updated) => {
+                    self.settings = updated;
+                    Task::none()
+                }
+                Err(err) => {
+                    self.unread_only = prev;
+                    self.settings.show_unread_only = prev;
+                    self.apply_article_filter();
+                    self.restore_selected_article();
+                    self.show_toast("Filtro non salvato", err, true)
+                }
+            },
+            Message::SidebarWidthSaved(res) => match res {
+                Ok(updated) => {
+                    self.settings = updated;
+                    Task::none()
+                }
+                Err(err) => self.show_toast("Larghezza sidebar non salvata", err, true),
+            },
+            Message::GeometrySaved(res) => {
+                if let Ok(updated) = res {
+                    self.settings = updated;
+                }
+                Task::none()
             }
 
             Message::CopyLog => {
