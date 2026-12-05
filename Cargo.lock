@@ -2192,6 +2192,7 @@ dependencies = [
  "arboard",
  "futures-util",
  "iced",
+ "iced_tiny_skia",
  "jiff",
  "libc",
  "na-core",
