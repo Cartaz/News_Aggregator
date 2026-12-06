@@ -416,10 +416,11 @@ impl NewsApp {
     }
 
     /// True while outer shell panels should use a lightweight vector bevel instead of
-    /// full Gaussian SDF shadow bitmaps: during active sidebar drag, live window resize,
-    /// or while a translucent modal scrim dims the shell behind a dialog.
+    /// full Gaussian SDF shadow bitmaps: during active sidebar drag or live window resize
+    /// (settled 250ms after the last resize event) so intermediate dimensions never thrash
+    /// `SHADOW_CACHE` or upload throwaway GPU shadow textures.
     fn live_resizing(&self) -> bool {
-        self.sidebar_dragging || self.resize_anchor_row.is_some() || self.modal.is_some()
+        self.sidebar_dragging || self.resize_anchor_row.is_some()
     }
 
     fn effective_sidebar_width(&self) -> f32 {

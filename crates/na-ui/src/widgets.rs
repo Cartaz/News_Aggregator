@@ -1,8 +1,5 @@
 //! Dark Neumorphism widgets shared by the application views.
 
-use std::cell::RefCell;
-
-use iced::advanced::graphics::damage;
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::renderer;
 use iced::advanced::widget::operation::{Focusable, TextInput};
@@ -17,7 +14,6 @@ use iced::{
     Alignment, Background, Border, Color, Element, Event, Font, Length, Point, Rectangle, Shadow,
     Size, Vector, font, mouse,
 };
-use iced_tiny_skia::Layer;
 use na_core::constants::UIConstraints;
 use suite_ui::{
     NeuKind, NeuSurface, ThemeTokens, neu_inset, neu_raised_soft, neu_raised_strong, styles,
@@ -28,8 +24,8 @@ pub const LINE: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.04);
 pub const ACCENT_BORDER: Color = Color::from_rgba(1.0, 0.4, 0.0, 0.24);
 pub const ACCENT_LINE: Color = Color::from_rgba(1.0, 0.4, 0.0, 0.16);
 /// Translucent dark scrim behind centered modal dialogs. Rendered by `ModalHost`
-/// as 4 hollow edge quads around the opaque modal panel interior so `tiny-skia`
-/// skips ~358k occluded pixels per frame at 1080p.
+/// as 4 hollow edge quads around the opaque modal panel interior to skip occluded
+/// fragment overdraw behind the dialog.
 pub const MODAL_BACKDROP: Color = Color::from_rgba(0.0, 0.0, 0.0, 0.56);
 
 pub fn font_semibold() -> Font {
@@ -686,13 +682,9 @@ fn char_width_ratio(c: char) -> f32 {
 ///
 /// - Preserves `shell`'s widget `Tree` state (scroll offsets, inputs) across modal open/close.
 /// - Paints the translucent `MODAL_BACKDROP` scrim as 4 hollow edge quads around the opaque
-///   modal panel interior so `tiny-skia` skips occluded pixels and zero scrim pixels are
-///   touched on interactions inside the dialog.
-/// - Keeps a tight bottom-right toast layer slot so non-toast frames never run `clip_mask.clear()`
-///   for an empty fullscreen layer and toast show/hide only damages the corner card.
-/// - Coalesces fragmented multi-rect damage into 1 origin-anchored bounding rect using a single
-///   layer snapshot (replacing `suite_ui::window_root`), while preserving focused `text_input`
-///   shortcut capture.
+///   modal panel interior to avoid occluded fragment overdraw behind the dialog.
+/// - Keeps a tight bottom-right toast layer slot and preserves focused `text_input`
+///   shortcut capture (replacing `suite_ui::window_root`).
 pub struct ModalHost<'a, Message> {
     children: [Element<'a, Message>; 3],
     has_modal: bool,
@@ -725,17 +717,6 @@ pub fn modal_host<'a, Message: 'a>(
     }
 }
 
-#[derive(Default)]
-struct ModalHostState(RefCell<CoalesceFrame>);
-
-#[derive(Default)]
-struct CoalesceFrame {
-    layers: Vec<Layer>,
-    epoch: u32,
-    marker_extent: (f32, f32),
-    prev_has_modal: bool,
-}
-
 /// Centered modal panel outer bounds matching `modal_surface`.
 fn modal_panel_bounds(window: Rectangle) -> Rectangle {
     let pw = (window.width - 80.0).clamp(320.0, 620.0);
@@ -747,97 +728,6 @@ fn modal_panel_bounds(window: Rectangle) -> Rectangle {
         ),
         Size::new(pw, ph),
     )
-}
-
-impl CoalesceFrame {
-    fn update(&mut self, layers: &[Layer], window: Rectangle, has_modal: bool) -> bool {
-        let was_modal = self.prev_has_modal;
-        self.prev_has_modal = has_modal;
-
-        if has_modal && !was_modal {
-            // Opening a modal: emit a full-viewport origin-anchored marker (`center = (0, 0)`)
-            // and bump `epoch` so:
-            // - Double-buffered close->reopen collapses N fragmented rects into 1 pass.
-            // - The next frame (`T + 1`, updating the 2nd swapchain buffer) AND subsequent
-            //   `CloseModal` frames (`Tiny` vs `Full(epoch)`) automatically fold all shell
-            //   shadow/scrim diffs into 1 single fullscreen pass.
-            self.marker_extent = (window.width, window.height);
-            self.layers.clear();
-            self.layers.extend_from_slice(layers);
-            return true;
-        }
-
-        if !has_modal && was_modal {
-            // Closing a modal: return to resting `Tiny` marker. Because both `T - 1` and
-            // `T - 2` (or `T - 1` alone for 1-frame modals) held `Full(epoch)` with center
-            // `(0, 0)`, `damage::diff` emits that `Full(epoch)` rect on `T` and `T + 1`
-            // (merging all restored shell shadow diffs into 1 pass), while `T + 2` onward
-            // sees `Tiny == Tiny` with zero marker spill.
-            self.marker_extent = (0.0, 0.0);
-            self.layers.clear();
-            self.layers.extend_from_slice(layers);
-            return false;
-        }
-
-        let should_coalesce = if self.layers.is_empty() {
-            false
-        } else {
-            let areas = damage::diff(&self.layers, layers, |l| vec![l.bounds], Layer::damage);
-            let grouped = damage::group(areas, window);
-            let k = grouped.len();
-            if k <= 1 {
-                false
-            } else if has_modal {
-                // While a modal remains open, keep `marker_extent = (window.width, window.height)`
-                // invariant so `CloseModal` always diffs against `Full(epoch)`. Only bump
-                // `epoch` when an in-modal update fragments into >= 4 rects.
-                if k >= 4 {
-                    self.marker_extent = (window.width, window.height);
-                    true
-                } else {
-                    false
-                }
-            } else {
-                let mut max_r = 0.0f32;
-                let mut max_b = 0.0f32;
-                let mut sum_area = 0.0f32;
-                for r in &grouped {
-                    max_r = max_r.max(r.x + r.width);
-                    max_b = max_b.max(r.y + r.height);
-                    sum_area += r.area();
-                }
-                let win_area = window.area().max(1.0);
-                let area_frac = sum_area / win_area;
-                // Collapse only heavily fragmented or near-full-screen damage
-                // (drag, filter, scroll) so localized updates (select-article,
-                // mark-selected-read) never spill full redraws onto the next buffer.
-                if k > 14 || (k >= 3 && area_frac > 0.80) {
-                    self.marker_extent = (max_r.min(window.width), max_b.min(window.height));
-                    true
-                } else {
-                    false
-                }
-            }
-        };
-
-        self.layers.clear();
-        self.layers.extend_from_slice(layers);
-        should_coalesce
-    }
-
-    fn marker(&self, window: Rectangle) -> Rectangle {
-        let (rx, by) = self.marker_extent;
-        if rx <= 0.0 || by <= 0.0 {
-            return Rectangle::new(Point::new(-2.0, -2.0), Size::new(1.0, 1.0));
-        }
-        let nudge = 1.0 + (self.epoch % 4) as f32;
-        let half_w = (rx + nudge).min(window.width + nudge);
-        let half_h = (by + nudge).min(window.height + nudge);
-        Rectangle::new(
-            Point::new(-half_w, -half_h),
-            Size::new(2.0 * half_w, 2.0 * half_h),
-        )
-    }
 }
 
 /// Operation matching `suite_ui::WindowRoot` so a focused text input keeps
@@ -864,11 +754,11 @@ impl Operation for Typing {
 
 impl<Message> Widget<Message, iced::Theme, iced::Renderer> for ModalHost<'_, Message> {
     fn tag(&self) -> tree::Tag {
-        tree::Tag::of::<ModalHostState>()
+        tree::Tag::stateless()
     }
 
     fn state(&self) -> tree::State {
-        tree::State::new(ModalHostState::default())
+        tree::State::None
     }
 
     fn children(&self) -> Vec<Tree> {
@@ -1045,9 +935,8 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for ModalHost<'_, Mes
             };
 
             renderer.with_layer(*viewport, |renderer| {
-                // 4 hollow scrim strips around the opaque modal panel interior so
-                // tiny-skia skips ~358k occluded pixels on open and 0 scrim pixels
-                // on clicks/typing inside the dialog.
+                // 4 hollow scrim strips around the opaque modal panel interior to
+                // avoid unnecessary fragment overdraw behind the dialog.
                 fill_strip(
                     renderer,
                     Rectangle::new(
@@ -1128,16 +1017,6 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for ModalHost<'_, Mes
                 );
             }
         });
-
-        let mut state = tree
-            .state
-            .downcast_ref::<ModalHostState>()
-            .0
-            .borrow_mut();
-        if state.update(renderer.layers(), *viewport, self.has_modal) {
-            state.epoch = state.epoch.wrapping_add(1);
-        }
-        renderer.with_layer(state.marker(*viewport), |_| {});
     }
 
     fn overlay<'b>(
@@ -1168,9 +1047,8 @@ impl<'a, Message: 'a> From<ModalHost<'a, Message>> for Element<'a, Message> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CoalesceFrame, elide_right, fit_text};
-    use iced::advanced::graphics::damage;
-    use iced::{Point, Rectangle, Size};
+    use super::{elide_right, fit_text, modal_panel_bounds};
+    use iced::{Rectangle, Size};
 
     #[test]
     fn live_panel_preserves_child_tree_state_across_shadow_toggle() {
@@ -1225,29 +1103,17 @@ mod tests {
     }
 
     #[test]
-    fn coalesced_marker_folds_modal_rects_into_one_tight_region() {
+    fn modal_panel_bounds_centers_and_clamps_dialog() {
         let window = Rectangle::with_size(Size::new(1920.0, 1052.0));
-        let mut frame = CoalesceFrame {
-            marker_extent: (1270.0, 851.0),
-            ..Default::default()
-        };
-        let before = frame.marker(window);
-        frame.epoch += 1;
-        let after = frame.marker(window);
-        assert_ne!(before, after);
-        let modal_rects = (0..10).map(|i| {
-            Rectangle::new(
-                Point::new(
-                    680.0 + (i % 5) as f32 * 110.0,
-                    260.0 + (i / 5) as f32 * 120.0,
-                ),
-                Size::new(80.0, 34.0),
-            )
-        });
-        let grouped = damage::group(modal_rects.chain([before, after]).collect(), window);
-        assert_eq!(grouped.len(), 1);
-        assert!(grouped[0].width <= 1276.0);
-        assert!(grouped[0].height <= 857.0);
+        let pb = modal_panel_bounds(window);
+        assert_eq!(pb.width, 620.0);
+        assert_eq!(pb.height, 650.0);
+        assert_eq!(pb.x, 650.0);
+        assert_eq!(pb.y, 201.0);
+
+        let small = modal_panel_bounds(Rectangle::with_size(Size::new(500.0, 420.0)));
+        assert_eq!(small.width, 420.0);
+        assert_eq!(small.height, 340.0);
     }
 
     #[test]

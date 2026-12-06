@@ -15,7 +15,7 @@ license = "GPL-3.0-or-later"
 [workspace.dependencies]
 suite-platform = { git = "https://github.com/Cartaz/rust-suite-common.git", rev = "40c2b99e82d7b14c03589b6e269d81bbbd69bb83" }
 suite-dbus = { git = "https://github.com/Cartaz/rust-suite-common.git", rev = "40c2b99e82d7b14c03589b6e269d81bbbd69bb83" }
-suite-ui = { git = "https://github.com/Cartaz/rust-suite-common.git", rev = "40c2b99e82d7b14c03589b6e269d81bbbd69bb83" }
+suite-ui = { git = "https://github.com/Cartaz/rust-suite-common.git", rev = "40c2b99e82d7b14c03589b6e269d81bbbd69bb83", default-features = false, features = ["wgpu"] }
 
 na-core = { path = "crates/na-core" }
 na-infra = { path = "crates/na-infra" }
@@ -27,8 +27,7 @@ encoding_rs = "0.8"
 feed-rs = "2.3"
 futures-util = "0.3"
 html-escape = "0.2"
-iced = { version = "0.14.0", default-features = false, features = ["tiny-skia", "tokio", "image-without-codecs", "advanced", "wayland", "x11"] }
-iced_tiny_skia = { version = "0.14.1", default-features = false }
+iced = { version = "0.14.0", default-features = false, features = ["wgpu", "tokio", "image-without-codecs", "advanced", "wayland", "x11"] }
 image = { version = "0.24", default-features = false, features = ["png", "ico", "gif", "jpeg"] }
 jiff = "0.2"
 ksni = { version = "0.3", features = ["blocking"] }
@@ -49,8 +48,12 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }
 url = "2.5"
 
+# Local patch until `rust-suite-common` branch `feat/wgpu-renderer-feature` is pushed.
+[patch."https://github.com/Cartaz/rust-suite-common.git"]
+suite-ui = { path = "../rust-suite-common/crates/suite-ui" }
+
 [profile.release]
-# The interface is drawn on the CPU: speed matters more than size.
+# Optimize for low 120Hz frame latency and minimal binary size.
 opt-level = 3
 lto = "fat"
 codegen-units = 1

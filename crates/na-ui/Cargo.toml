@@ -14,7 +14,6 @@ path = "src/main.rs"
 arboard.workspace = true
 futures-util.workspace = true
 iced.workspace = true
-iced_tiny_skia.workspace = true
 jiff.workspace = true
 libc.workspace = true
 na-core.workspace = true

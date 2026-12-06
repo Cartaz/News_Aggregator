@@ -1,8 +1,8 @@
 //! News Aggregator — Native Rust Dark Neumorphism desktop application.
 //!
-//! Uses `iced::daemon` (`tiny-skia` on Wayland `wl_shm`) with bounded thread pools
-//! (`TOKIO_WORKER_THREADS=2`, `MALLOC_ARENA_MAX=2`) for
-//! minimal idle PSS (<= 35 MiB open, <= 14 MiB hidden in system tray).
+//! Uses `iced::daemon` with pure `wgpu` GPU acceleration on Wayland/X11 and bounded
+//! thread pools (`TOKIO_WORKER_THREADS=2`, `MALLOC_ARENA_MAX=2`) for sub-8.334ms
+//! 120Hz frame latency and compact memory footprint.
 
 mod app;
 mod icons;

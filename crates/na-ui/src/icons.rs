@@ -2,7 +2,7 @@
 //! vector UI glyphs (zero font-fallback tofu), and window icon builder.
 //!
 //! All `iced::widget::image::Handle`s are rasterized once and cached so `view()`
-//! never allocates or duplicates image IDs in `iced_tiny_skia`.
+//! never allocates or duplicates image IDs in `iced_wgpu`.
 
 use std::collections::HashMap;
 use std::path::Path;
