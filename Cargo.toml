@@ -13,9 +13,9 @@ rust-version = "1.89"
 license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
-suite-platform = { git = "https://github.com/Cartaz/rust-suite-common.git", rev = "40c2b99e82d7b14c03589b6e269d81bbbd69bb83" }
-suite-dbus = { git = "https://github.com/Cartaz/rust-suite-common.git", rev = "40c2b99e82d7b14c03589b6e269d81bbbd69bb83" }
-suite-ui = { git = "https://github.com/Cartaz/rust-suite-common.git", rev = "40c2b99e82d7b14c03589b6e269d81bbbd69bb83", default-features = false, features = ["wgpu"] }
+suite-platform = { git = "https://github.com/Cartaz/rust-suite-common.git", rev = "a070dbea2a78fa054728e0ae5d82aaea2eb0db44" }
+suite-dbus = { git = "https://github.com/Cartaz/rust-suite-common.git", rev = "a070dbea2a78fa054728e0ae5d82aaea2eb0db44" }
+suite-ui = { git = "https://github.com/Cartaz/rust-suite-common.git", rev = "a070dbea2a78fa054728e0ae5d82aaea2eb0db44", default-features = false, features = ["wgpu"] }
 
 na-core = { path = "crates/na-core" }
 na-infra = { path = "crates/na-infra" }
@@ -48,12 +48,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }
 url = "2.5"
 
-# Local patch until `rust-suite-common` branch `feat/wgpu-renderer-feature` is pushed.
-[patch."https://github.com/Cartaz/rust-suite-common.git"]
-suite-ui = { path = "../rust-suite-common/crates/suite-ui" }
-
 [profile.release]
-# Optimize for low 120Hz frame latency and minimal binary size.
+# Frame time matters more than binary size.
 opt-level = 3
 lto = "fat"
 codegen-units = 1

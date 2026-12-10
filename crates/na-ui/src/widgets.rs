@@ -2,11 +2,9 @@
 
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::renderer;
-use iced::advanced::widget::operation::{Focusable, TextInput};
 use iced::advanced::widget::{Operation, Tree, tree};
 use iced::advanced::{Clipboard, Shell, Widget};
 use iced::alignment::{Horizontal, Vertical};
-use iced::keyboard::{self, Key, key::Named};
 use iced::widget::{
     self, Space, button, column, container, mouse_area, opaque, row, text, text_input,
 };
@@ -453,10 +451,9 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for FlatPanel<'_, Mes
 }
 
 /// Panel surface that renders full Gaussian SDF shadows at rest, and a zero-allocation
-/// vector bevel (`FlatPanel`) during active sidebar dragging, live window resizing, or
-/// behind a translucent modal scrim so intermediate frames never thrash `SHADOW_CACHE`
-/// or pay for 5 dimmed full-height shadow blits — while preserving 100% of child `Tree`
-/// state across toggles.
+/// vector bevel (`FlatPanel`) during active sidebar dragging or live window resizing, so
+/// intermediate frames never thrash `SHADOW_CACHE`, while preserving child `Tree` state
+/// across toggles.
 pub fn live_panel<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     strong: bool,
@@ -504,6 +501,14 @@ pub fn divider_line<'a, Message: 'a>(visible: bool) -> Element<'a, Message> {
         .into()
 }
 
+/// Size of the dialog drawn by `modal_surface` in a window of the given size.
+pub fn modal_panel_size(window: Size) -> Size {
+    Size::new(
+        (window.width - 80.0).clamp(320.0, 620.0),
+        (window.height - 80.0).clamp(300.0, 650.0),
+    )
+}
+
 /// Centered dark neumorphic modal dialog.
 ///
 /// The translucent `MODAL_BACKDROP` scrim around the dialog is painted by
@@ -518,8 +523,10 @@ pub fn modal_surface<'a, Message: Clone + 'a>(
     close_msg: Message,
     body: Element<'a, Message>,
 ) -> Element<'a, Message> {
-    let panel_w = (window_w - 80.0).clamp(320.0, 620.0);
-    let panel_h = (window_h - 80.0).clamp(300.0, 650.0);
+    let Size {
+        width: panel_w,
+        height: panel_h,
+    } = modal_panel_size(Size::new(window_w, window_h));
 
     let header = row![
         column![
@@ -683,8 +690,9 @@ fn char_width_ratio(c: char) -> f32 {
 /// - Preserves `shell`'s widget `Tree` state (scroll offsets, inputs) across modal open/close.
 /// - Paints the translucent `MODAL_BACKDROP` scrim as 4 hollow edge quads around the opaque
 ///   modal panel interior to avoid occluded fragment overdraw behind the dialog.
-/// - Keeps a tight bottom-right toast layer slot and preserves focused `text_input`
-///   shortcut capture (replacing `suite_ui::window_root`).
+/// - Sends events only to the top layer (the dialog when one is open), so the hidden
+///   shell does no work; operations reach every shown layer.
+/// - Draws the toast in its own bottom-right layer.
 pub struct ModalHost<'a, Message> {
     children: [Element<'a, Message>; 3],
     has_modal: bool,
@@ -719,8 +727,10 @@ pub fn modal_host<'a, Message: 'a>(
 
 /// Centered modal panel outer bounds matching `modal_surface`.
 fn modal_panel_bounds(window: Rectangle) -> Rectangle {
-    let pw = (window.width - 80.0).clamp(320.0, 620.0);
-    let ph = (window.height - 80.0).clamp(300.0, 650.0);
+    let Size {
+        width: pw,
+        height: ph,
+    } = modal_panel_size(window.size());
     Rectangle::new(
         Point::new(
             window.x + ((window.width - pw) * 0.5).floor(),
@@ -728,28 +738,6 @@ fn modal_panel_bounds(window: Rectangle) -> Rectangle {
         ),
         Size::new(pw, ph),
     )
-}
-
-/// Operation matching `suite_ui::WindowRoot` so a focused text input keeps
-/// keys it does not consume from firing global app shortcuts.
-#[derive(Default)]
-struct Typing {
-    in_text_input: bool,
-    found: bool,
-}
-
-impl Operation for Typing {
-    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
-        operate(self);
-    }
-
-    fn text_input(&mut self, _: Option<&widget::Id>, _: Rectangle, _: &mut dyn TextInput) {
-        self.in_text_input = true;
-    }
-
-    fn focusable(&mut self, _: Option<&widget::Id>, _: Rectangle, state: &mut dyn Focusable) {
-        self.found |= std::mem::take(&mut self.in_text_input) && state.is_focused();
-    }
 }
 
 impl<Message> Widget<Message, iced::Theme, iced::Renderer> for ModalHost<'_, Message> {
@@ -781,9 +769,10 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for ModalHost<'_, Mes
     ) -> layout::Node {
         let size = limits.max();
         let full = layout::Limits::new(Size::ZERO, size);
-        let shell_node = self.children[0]
-            .as_widget_mut()
-            .layout(&mut tree.children[0], renderer, &full);
+        let shell_node =
+            self.children[0]
+                .as_widget_mut()
+                .layout(&mut tree.children[0], renderer, &full);
         let modal_node = if self.has_modal {
             self.children[1]
                 .as_widget_mut()
@@ -808,14 +797,19 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for ModalHost<'_, Mes
         renderer: &iced::Renderer,
         operation: &mut dyn Operation,
     ) {
-        let active = if self.has_modal { 1 } else { 0 };
-        if let Some(child_layout) = layout.children().nth(active) {
-            self.children[active].as_widget_mut().operate(
-                &mut tree.children[active],
-                child_layout,
-                renderer,
-                operation,
-            );
+        // Every shown layer, so scroll and focus tasks reach the shell under a dialog.
+        let shown = [true, self.has_modal, self.has_toast];
+        for (((child, state), child_layout), _) in self
+            .children
+            .iter_mut()
+            .zip(&mut tree.children)
+            .zip(layout.children())
+            .zip(shown)
+            .filter(|(_, shown)| *shown)
+        {
+            child
+                .as_widget_mut()
+                .operate(state, child_layout, renderer, operation);
         }
     }
 
@@ -842,20 +836,6 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for ModalHost<'_, Mes
                 shell,
                 viewport,
             );
-        }
-
-        if let Event::Keyboard(keyboard::Event::KeyPressed { key, .. }) = event
-            && !matches!(
-                key,
-                Key::Named(Named::Tab | Named::ArrowUp | Named::ArrowDown)
-            )
-            && !shell.is_event_captured()
-        {
-            let mut typing = Typing::default();
-            self.operate(tree, layout, renderer, &mut typing);
-            if typing.found {
-                shell.capture_event();
-            }
         }
     }
 
@@ -979,11 +959,11 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for ModalHost<'_, Mes
             });
         }
 
-        // Tight bottom-right layer bounds for toast: when hidden, a 1x1 corner
-        // box avoids extra `clip_mask.clear()` passes on unrelated window damage;
-        // when shown, only the toast corner is invalidated.
-        let toast_bounds = if self.has_toast {
-            Rectangle::new(
+        // Only the toast corner is its own layer.
+        if self.has_toast
+            && let Some(tl) = toast_layout
+        {
+            let toast_bounds = Rectangle::new(
                 Point::new(
                     (viewport.x + viewport.width - self.toast_size.width).max(viewport.x),
                     (viewport.y + viewport.height - self.toast_size.height).max(viewport.y),
@@ -992,20 +972,8 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for ModalHost<'_, Mes
                     self.toast_size.width.min(viewport.width),
                     self.toast_size.height.min(viewport.height),
                 ),
-            )
-        } else {
-            Rectangle::new(
-                Point::new(
-                    (viewport.x + viewport.width - 1.0).max(viewport.x),
-                    (viewport.y + viewport.height - 1.0).max(viewport.y),
-                ),
-                Size::new(1.0, 1.0),
-            )
-        };
-        renderer.with_layer(toast_bounds, |renderer| {
-            if self.has_toast
-                && let Some(tl) = toast_layout
-            {
+            );
+            renderer.with_layer(toast_bounds, |renderer| {
                 self.children[2].as_widget().draw(
                     &tree.children[2],
                     renderer,
@@ -1015,8 +983,8 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for ModalHost<'_, Mes
                     cursor,
                     viewport,
                 );
-            }
-        });
+            });
+        }
     }
 
     fn overlay<'b>(
@@ -1051,55 +1019,40 @@ mod tests {
     use iced::{Rectangle, Size};
 
     #[test]
-    fn live_panel_preserves_child_tree_state_across_shadow_toggle() {
+    fn live_panel_keeps_the_inner_state_when_the_shadow_changes() {
         use super::live_panel;
+        use iced::Length;
         use iced::advanced::widget::Tree;
         use iced::widget::text_input;
-        use iced::Length;
 
-        let initial: iced::Element<'_, ()> = live_panel(
-            text_input("placeholder", "hello"),
-            true,
-            false,
-            Length::Fill,
-            Length::Fill,
-            12,
-            14.0,
-        );
-        let mut tree = Tree::new(&initial);
-        assert_eq!(tree.children.len(), 1);
-        let inner_tag_before = tree.children[0].tag;
+        type InputState =
+            text_input::State<<iced::Renderer as iced::advanced::text::Renderer>::Paragraph>;
 
-        // Mutate inner state pointer via custom state box in a child check:
-        // Replace child's state with a sentinel via a stateful wrapper test.
-        let toggled_on: iced::Element<'_, ()> = live_panel(
-            text_input("placeholder", "hello"),
-            true,
-            true,
-            Length::Fill,
-            Length::Fill,
-            12,
-            14.0,
-        );
-        let old_ptr = &tree.children[0] as *const Tree;
-        tree.diff(&toggled_on);
-        assert_eq!(tree.children.len(), 1);
-        assert_eq!(tree.children[0].tag, inner_tag_before);
-        assert_eq!(&tree.children[0] as *const Tree, old_ptr);
+        let panel = |live_resizing| -> iced::Element<'static, ()> {
+            live_panel(
+                text_input("placeholder", "hello"),
+                true,
+                live_resizing,
+                Length::Fill,
+                Length::Fill,
+                12,
+                14.0,
+            )
+        };
+        fn input(tree: &mut Tree) -> &mut InputState {
+            tree.children[0].state.downcast_mut()
+        }
 
-        let toggled_off: iced::Element<'_, ()> = live_panel(
-            text_input("placeholder", "hello"),
-            true,
-            false,
-            Length::Fill,
-            Length::Fill,
-            12,
-            14.0,
-        );
-        tree.diff(&toggled_off);
-        assert_eq!(tree.children.len(), 1);
-        assert_eq!(tree.children[0].tag, inner_tag_before);
-        assert_eq!(&tree.children[0] as *const Tree, old_ptr);
+        let mut tree = Tree::new(panel(false));
+        input(&mut tree).focus();
+
+        for live_resizing in [true, false] {
+            tree.diff(panel(live_resizing));
+            assert!(
+                input(&mut tree).is_focused(),
+                "live_resizing = {live_resizing}"
+            );
+        }
     }
 
     #[test]

@@ -1,15 +1,16 @@
 //! News Aggregator — Native Rust Dark Neumorphism desktop application.
 //!
-//! Uses `iced::daemon` with pure `wgpu` GPU acceleration on Wayland/X11 and bounded
-//! thread pools (`TOKIO_WORKER_THREADS=2`, `MALLOC_ARENA_MAX=2`) for sub-8.334ms
-//! 120Hz frame latency and compact memory footprint.
+//! Uses `iced::daemon` drawn by `wgpu` (Vulkan, or OpenGL when Vulkan finds no GPU) on
+//! Wayland/X11 and bounded thread pools (`TOKIO_WORKER_THREADS=2`, `MALLOC_ARENA_MAX=2`)
+//! for frames under 8.334 ms (120 Hz) and a small memory footprint.
 
 mod app;
 mod icons;
 mod widgets;
 
 use std::cell::RefCell;
-use std::process::ExitCode;
+use std::os::unix::process::CommandExt;
+use std::process::{Command, ExitCode};
 use std::time::Instant;
 
 use app::{AppFlags, NewsApp};
@@ -62,9 +63,15 @@ fn run_core_benchmark() {
 }
 
 fn main() -> ExitCode {
+    // Unless told otherwise, wgpu starts OpenGL next to Vulkan, and OpenGL keeps Mesa's LLVM
+    // and gallium loaded (about 18 MiB) for as long as the app runs, even in the tray.
+    let vulkan_first = std::env::var_os("WGPU_BACKEND").is_none();
     // Bound worker thread pools BEFORE iced and tokio initialize.
     // SAFETY: invoked at the very beginning of `main()` before spawning any threads.
     unsafe {
+        if vulkan_first {
+            std::env::set_var("WGPU_BACKEND", "vulkan");
+        }
         if std::env::var_os("TOKIO_WORKER_THREADS").is_none() {
             std::env::set_var("TOKIO_WORKER_THREADS", "2");
         }
@@ -121,6 +128,21 @@ fn main() -> ExitCode {
         .run();
     match outcome {
         Ok(()) => ExitCode::SUCCESS,
+        Err(iced::Error::GraphicsCreationFailed(err)) if vulkan_first => {
+            eprintln!("Vulkan non disponibile ({err}): riavvio con OpenGL.");
+            // The window was being opened, so the new process must show it.
+            let err = std::env::current_exe().map_or_else(
+                |err| err,
+                |exe| {
+                    Command::new(exe)
+                        .args(args.iter().skip(1).filter(|a| *a != "--start-hidden"))
+                        .env("WGPU_BACKEND", "gl")
+                        .exec()
+                },
+            );
+            eprintln!("Interfaccia non avviata: {err}");
+            ExitCode::FAILURE
+        }
         Err(err) => {
             eprintln!("Interfaccia non avviata: {err}");
             ExitCode::FAILURE
