@@ -18,7 +18,7 @@ use iced::alignment::{Horizontal, Vertical};
 use iced::keyboard::{self, Key, Modifiers};
 use iced::widget::{
     self, Space, column, container, image as iced_image, mouse_area, operation, row, scrollable,
-    stack, text, text_input,
+    text, text_input,
 };
 use iced::{
     Alignment, Background, Border, Color, Element, Length, Size, Subscription, Task, event, window,
@@ -44,16 +44,17 @@ use na_infra::settings_store::SettingsManager;
 use na_infra::single_instance::{InstanceGuard, next_show_request};
 use na_infra::site_icon_service::SiteIconService;
 use suite_dbus::DesktopNotifier;
-use suite_ui::{ThemeTokens, neu_inset, neu_raised_soft, neu_raised_strong, styles, window_root};
+use suite_ui::{ThemeTokens, neu_inset, neu_raised_soft, styles, window_root};
 use tokio::sync::mpsc as tokio_mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
+use unicode_width::UnicodeWidthChar;
 
 use crate::icons::{APP_ICON_SVG, AccentIconCache, build_window_icon};
 use crate::widgets::{
     ACCENT_BORDER, ACCENT_LINE, TEXT_MUTED, divider_line, elide_right, fit_text, font_bold,
-    font_mono, font_regular, font_semibold, modal_surface, neu_btn, neu_icon_btn, neu_text_field,
-    neu_toggle, scaled_px, toast_overlay,
+    font_mono, font_regular, font_semibold, live_panel, modal_host, modal_panel_size,
+    modal_surface, neu_btn, neu_icon_btn, neu_text_field, neu_toggle, scaled_px, toast_overlay,
 };
 
 /// Article row height at the default text size, without its divider.
@@ -92,7 +93,12 @@ pub enum ModalState {
     },
     LogViewer {
         path: String,
-        text: String,
+        raw_lines: Vec<String>,
+        wrapped_lines: Vec<String>,
+        /// Columns `wrapped_lines` were wrapped at.
+        columns: usize,
+        scroll_y: f32,
+        viewport_h: f32,
     },
 }
 
@@ -141,7 +147,9 @@ pub enum Message {
     OpenRemoveFeed,
     OpenSettings,
     OpenLog,
-    LogLoaded(String, String),
+    /// Log path, its lines, and those lines wrapped at the given number of columns.
+    LogLoaded(String, Vec<String>, Vec<String>, usize),
+    LogScrolled(scrollable::Viewport),
     CloseModal,
 
     // Modal inputs & submits
@@ -166,6 +174,7 @@ pub enum Message {
     SettingsScaleDelta(f64),
     SubmitSettings,
     SettingsSaved(Result<Settings, String>),
+    PrefsSaved(Result<(), String>),
 
     CopyLog,
 
@@ -198,9 +207,14 @@ pub struct NewsApp {
     window_ready: bool,
     window_size: Size,
     geometry_gen: u64,
+    /// The window size changed less than 250 ms ago.
+    window_resizing: bool,
 
     sidebar_width: f32,
     sidebar_dragging: bool,
+    /// Latest unread filter, sidebar width and window size to save. Each save reads them
+    /// while holding the settings write lock, so the last one to run writes the newest.
+    wanted_prefs: Arc<Mutex<Settings>>,
     sidebar_drag_anchor_x: Option<f32>,
     sidebar_drag_start_width: f32,
 
@@ -213,6 +227,7 @@ pub struct NewsApp {
     all_articles: Vec<ArticleRowData>,
     visible_articles: Vec<ArticleRowData>,
     article_scroll_id: widget::Id,
+    log_scroll_id: widget::Id,
     detail_scroll_id: widget::Id,
     article_scroll_y: f32,
     article_viewport_h: f32,
@@ -295,8 +310,10 @@ impl NewsApp {
             window_ready: false,
             window_size,
             geometry_gen: 0,
+            window_resizing: false,
             sidebar_width,
             sidebar_dragging: false,
+            wanted_prefs: Arc::new(Mutex::new(Settings::default())),
             sidebar_drag_anchor_x: None,
             sidebar_drag_start_width: sidebar_width,
             scope_kind: ScopeKind::All,
@@ -307,6 +324,7 @@ impl NewsApp {
             all_articles: Vec::new(),
             visible_articles: Vec::new(),
             article_scroll_id: widget::Id::unique(),
+            log_scroll_id: widget::Id::unique(),
             detail_scroll_id: widget::Id::unique(),
             article_scroll_y: 0.0,
             article_viewport_h: 650.0,
@@ -378,6 +396,7 @@ impl NewsApp {
         // The new window's list starts from the top.
         self.article_scroll_y = 0.0;
         self.resize_anchor_row = None;
+        self.window_resizing = false;
         open_task.map(Message::WindowOpened)
     }
 
@@ -406,6 +425,14 @@ impl NewsApp {
 
     fn dense_layout(&self) -> bool {
         self.window_size.width < 1020.0
+    }
+
+    /// True while outer shell panels should use a lightweight vector bevel instead of
+    /// full Gaussian SDF shadow bitmaps: during active sidebar drag or live window resize
+    /// (settled 250ms after the last resize event) so intermediate dimensions never thrash
+    /// `SHADOW_CACHE` or upload throwaway GPU shadow textures.
+    fn live_resizing(&self) -> bool {
+        self.sidebar_dragging || self.window_resizing
     }
 
     fn effective_sidebar_width(&self) -> f32 {
@@ -747,23 +774,95 @@ impl NewsApp {
         )
     }
 
-    fn persist_geometry_now(&mut self) {
-        let w = (self.window_size.width.round() as i32).clamp(
-            UIConstraints::WINDOW_MIN_WIDTH,
-            UIConstraints::WINDOW_MAX_DIMENSION,
-        );
-        let h = (self.window_size.height.round() as i32).clamp(
-            UIConstraints::WINDOW_MIN_HEIGHT,
-            UIConstraints::WINDOW_MAX_DIMENSION,
-        );
-        if w == self.settings.window_width && h == self.settings.window_height {
-            return;
+    /// Wrap the open log for the current window width, keeping the same line at the top.
+    /// `old_line_h` is the row height before the resize: the text scale follows the width.
+    fn rewrap_log(&mut self, old_line_h: f32) -> Task<Message> {
+        let to = self.log_columns();
+        let line_h = log_line_height(self.font_scale());
+        let Some(ModalState::LogViewer {
+            raw_lines,
+            wrapped_lines,
+            columns,
+            scroll_y,
+            ..
+        }) = &mut self.modal
+        else {
+            return Task::none();
+        };
+        if raw_lines.is_empty() || (*columns == to && old_line_h == line_h) {
+            return Task::none();
         }
-        if let Ok(updated) = self.settings_mgr.update(|s| {
-            s.window_width = w;
-            s.window_height = h;
-        }) {
-            self.settings = updated;
+        let top = (*scroll_y / old_line_h).floor() as usize;
+        let (mut old_rows, mut new_rows) = (0, 0);
+        for line in raw_lines.iter().map(std::slice::from_ref) {
+            old_rows += wrap_log_lines(line, *columns).len();
+            if old_rows > top {
+                break;
+            }
+            new_rows += wrap_log_lines(line, to).len();
+        }
+        *wrapped_lines = wrap_log_lines(raw_lines, to);
+        *columns = to;
+        *scroll_y = new_rows as f32 * line_h;
+        operation::scroll_to(
+            self.log_scroll_id.clone(),
+            scrollable::AbsoluteOffset {
+                x: 0.0,
+                y: *scroll_y,
+            },
+        )
+    }
+
+    /// Characters that fit on one line of the log viewer.
+    fn log_columns(&self) -> usize {
+        let panel_w = modal_panel_size(self.window_size).width;
+        let inner_w = (panel_w - 56.0 - 36.0).max(180.0);
+        let char_w = scaled_px(10.0, self.font_scale()) * 0.62;
+        ((inner_w / char_w).floor() as usize).max(24)
+    }
+
+    /// Window size to remember, within the supported range.
+    fn window_geometry(&self) -> (i32, i32) {
+        (
+            (self.window_size.width.round() as i32).clamp(
+                UIConstraints::WINDOW_MIN_WIDTH,
+                UIConstraints::WINDOW_MAX_DIMENSION,
+            ),
+            (self.window_size.height.round() as i32).clamp(
+                UIConstraints::WINDOW_MIN_HEIGHT,
+                UIConstraints::WINDOW_MAX_DIMENSION,
+            ),
+        )
+    }
+
+    /// Save the unread filter, sidebar width and window size from `self.settings` off the
+    /// UI thread.
+    fn save_prefs(&mut self) -> Task<Message> {
+        *lock(&self.wanted_prefs) = self.settings.clone();
+        let mgr = Arc::clone(&self.settings_mgr);
+        let wanted = Arc::clone(&self.wanted_prefs);
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || write_wanted_prefs(&mgr, &wanted))
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()))
+            },
+            Message::PrefsSaved,
+        )
+    }
+
+    /// Save the window size and any preference not saved yet, on the UI thread, before
+    /// the window closes or the app quits.
+    fn save_prefs_now(&mut self) {
+        (self.settings.window_width, self.settings.window_height) = self.window_geometry();
+        *lock(&self.wanted_prefs) = self.settings.clone();
+        let saved = self.settings_mgr.snapshot();
+        let mut wanted = saved.clone();
+        copy_prefs(&self.settings, &mut wanted);
+        if wanted != saved
+            && let Err(err) = write_wanted_prefs(&self.settings_mgr, &self.wanted_prefs)
+        {
+            error!("Preferenze non salvate: {err}");
         }
     }
 
@@ -772,7 +871,14 @@ impl NewsApp {
             return iced::exit();
         }
         self.shutting_down = true;
-        self.persist_geometry_now();
+        self.stop_services();
+        info!("Shutdown pulito completato");
+        iced::exit()
+    }
+
+    /// Save everything and stop background work, before the app quits.
+    fn stop_services(&mut self) {
+        self.save_prefs_now();
         if let Some(cancel) = self.refresh_cancel.take() {
             cancel.cancel();
         }
@@ -781,8 +887,6 @@ impl NewsApp {
         if let Some(tray) = self.tray.as_mut() {
             tray.shutdown();
         }
-        info!("Shutdown pulito completato");
-        iced::exit()
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -802,12 +906,20 @@ impl NewsApp {
                 Task::none()
             }
             Message::WindowResized(id, size) => {
-                if self.main_window == Some(id) && size.width >= 200.0 && size.height >= 200.0 {
+                // Showing the window reports its size again: not a resize.
+                if self.main_window == Some(id)
+                    && size != self.window_size
+                    && size.width >= 200.0
+                    && size.height >= 200.0
+                {
+                    let old_log_line_h = log_line_height(self.font_scale());
                     let old_pitch = self.row_pitch();
                     let row = *self
                         .resize_anchor_row
                         .get_or_insert(self.article_scroll_y / old_pitch);
                     self.window_size = size;
+                    self.window_resizing = true;
+                    let log_task = self.rewrap_log(old_log_line_h);
                     self.geometry_gen += 1;
                     let gen_id = self.geometry_gen;
                     let settle_task = Task::perform(
@@ -817,21 +929,30 @@ impl NewsApp {
                         },
                         Message::GeometrySettled,
                     );
-                    return Task::batch([settle_task, self.keep_article_scroll(row, old_pitch)]);
+                    return Task::batch([
+                        settle_task,
+                        self.keep_article_scroll(row, old_pitch),
+                        log_task,
+                    ]);
                 }
                 Task::none()
             }
             Message::GeometrySettled(gen_id) => {
                 if gen_id == self.geometry_gen {
                     self.resize_anchor_row = None;
+                    self.window_resizing = false;
                 }
                 if gen_id == self.geometry_gen && !self.shutting_down {
-                    self.persist_geometry_now();
+                    let geometry = self.window_geometry();
+                    if geometry != (self.settings.window_width, self.settings.window_height) {
+                        (self.settings.window_width, self.settings.window_height) = geometry;
+                        return self.save_prefs();
+                    }
                 }
                 Task::none()
             }
             Message::CloseRequested(id) => {
-                self.persist_geometry_now();
+                self.save_prefs_now();
                 if self.settings.close_to_tray && self.tray_available() && !self.shutting_down {
                     return self.close_window(id);
                 }
@@ -845,7 +966,7 @@ impl NewsApp {
                         true,
                     );
                 }
-                self.persist_geometry_now();
+                self.save_prefs_now();
                 match self.main_window {
                     Some(id) => self.close_window(id),
                     None => Task::none(),
@@ -860,7 +981,7 @@ impl NewsApp {
                         Some(_) if !self.window_ready => Task::none(),
                         // Wayland cannot raise or unminimize an existing window.
                         Some(id) => {
-                            self.persist_geometry_now();
+                            self.save_prefs_now();
                             Task::batch([self.close_window(id), self.open_window()])
                         }
                         None => self.open_window(),
@@ -905,14 +1026,11 @@ impl NewsApp {
                         UIConstraints::SOURCE_LIST_MIN_WIDTH,
                         UIConstraints::SOURCE_LIST_MAX_WIDTH,
                     );
-                    if let Err(err) = self.settings_mgr.update(|s| s.source_split_width = w) {
-                        return self.show_toast(
-                            "Larghezza sidebar non salvata",
-                            err.to_string(),
-                            true,
-                        );
+                    if w == self.settings.source_split_width {
+                        return Task::none();
                     }
                     self.settings.source_split_width = w;
+                    return self.save_prefs();
                 }
                 Task::none()
             }
@@ -922,10 +1040,11 @@ impl NewsApp {
                     .resized_sidebar(self.sidebar_width, delta as f32)
                     .round() as i32;
                 self.sidebar_width = w as f32;
-                if let Ok(updated) = self.settings_mgr.update(|s| s.source_split_width = w) {
-                    self.settings = updated;
+                if w == self.settings.source_split_width {
+                    return Task::none();
                 }
-                Task::none()
+                self.settings.source_split_width = w;
+                self.save_prefs()
             }
 
             Message::SelectSource(idx) => {
@@ -996,26 +1115,11 @@ impl NewsApp {
             }
 
             Message::ToggleUnreadOnly => {
-                let next = !self.unread_only;
-                self.unread_only = next;
+                self.unread_only = !self.unread_only;
+                self.settings.show_unread_only = self.unread_only;
                 self.apply_article_filter();
                 self.restore_selected_article();
-                let scroll_task = self.reset_article_scroll();
-                match self.settings_mgr.update(|s| s.show_unread_only = next) {
-                    Ok(updated) => {
-                        self.settings = updated;
-                        scroll_task
-                    }
-                    Err(err) => {
-                        self.unread_only = self.settings.show_unread_only;
-                        self.apply_article_filter();
-                        self.restore_selected_article();
-                        Task::batch([
-                            scroll_task,
-                            self.show_toast("Filtro non salvato", err.to_string(), true),
-                        ])
-                    }
-                }
+                Task::batch([self.reset_article_scroll(), self.save_prefs()])
             }
 
             Message::OpenSelectedArticle => {
@@ -1171,22 +1275,55 @@ impl NewsApp {
             }
             Message::OpenLog => {
                 let log_path = self.paths.log_file.clone();
+                let max_cols = self.log_columns();
                 self.modal_busy = false;
                 self.modal = Some(ModalState::LogViewer {
                     path: log_path.display().to_string(),
-                    text: "Caricamento log…".to_string(),
+                    raw_lines: Vec::new(),
+                    wrapped_lines: vec!["Caricamento log…".to_string()],
+                    columns: max_cols,
+                    scroll_y: 0.0,
+                    viewport_h: 420.0,
                 });
                 Task::perform(
                     async move {
                         let tail = read_log_tail(&log_path, 300);
-                        (tail.path, tail.lines.join("\n"))
+                        let wrapped = wrap_log_lines(&tail.lines, max_cols);
+                        (tail.path, tail.lines, wrapped)
                     },
-                    |(p, t)| Message::LogLoaded(p, t),
+                    move |(p, raw, wrapped)| Message::LogLoaded(p, raw, wrapped, max_cols),
                 )
             }
-            Message::LogLoaded(path, text) => {
-                if matches!(self.modal, Some(ModalState::LogViewer { .. })) {
-                    self.modal = Some(ModalState::LogViewer { path, text });
+            Message::LogLoaded(path, raw_lines, mut wrapped_lines, max_cols) => {
+                // The window may have been resized while the log was read.
+                let now_cols = self.log_columns();
+                if now_cols != max_cols {
+                    wrapped_lines = wrap_log_lines(&raw_lines, now_cols);
+                }
+                if let Some(ModalState::LogViewer { viewport_h, .. }) = self.modal {
+                    self.modal = Some(ModalState::LogViewer {
+                        path,
+                        raw_lines,
+                        wrapped_lines,
+                        columns: now_cols,
+                        scroll_y: 0.0,
+                        viewport_h,
+                    });
+                }
+                Task::none()
+            }
+            Message::LogScrolled(vp) => {
+                if let Some(ModalState::LogViewer {
+                    scroll_y,
+                    viewport_h,
+                    ..
+                }) = &mut self.modal
+                {
+                    *scroll_y = vp.absolute_offset().y.max(0.0);
+                    let h = vp.bounds().height;
+                    if h > 50.0 {
+                        *viewport_h = h;
+                    }
                 }
                 Task::none()
             }
@@ -1411,7 +1548,9 @@ impl NewsApp {
             Message::SettingsSaved(res) => {
                 self.modal_busy = false;
                 match res {
-                    Ok(updated) => {
+                    Ok(mut updated) => {
+                        // A preference save may still be running: keep what is on screen.
+                        copy_prefs(&self.settings, &mut updated);
                         let _ = self
                             .feed_mgr
                             .set_max_items_per_feed(updated.max_items_per_feed as usize);
@@ -1426,10 +1565,17 @@ impl NewsApp {
                     Err(err) => self.show_toast("Impostazioni non salvate", err, true),
                 }
             }
+            Message::PrefsSaved(res) => match res {
+                Ok(()) => Task::none(),
+                Err(err) => self.show_toast("Preferenze non salvate", err, true),
+            },
 
             Message::CopyLog => {
                 let text = match &self.modal {
-                    Some(ModalState::LogViewer { text, .. }) => text.clone(),
+                    // Nothing loaded yet: keep what is on the clipboard.
+                    Some(ModalState::LogViewer { raw_lines, .. }) if !raw_lines.is_empty() => {
+                        raw_lines.join("\n")
+                    }
                     _ => return Task::none(),
                 };
                 let ok = arboard::Clipboard::new()
@@ -1711,22 +1857,13 @@ impl NewsApp {
         .height(Length::Fill)
         .padding(shell_margin);
 
-        let mut layers: Vec<Element<'_, Message>> = vec![shell.into()];
+        let modal = self.modal.as_ref().map(|m| self.view_modal(m, fs));
+        let toast = self
+            .toast
+            .as_ref()
+            .map(|t| toast_overlay(&t.title, &t.message, t.is_error, fs));
 
-        if let Some(modal) = &self.modal {
-            layers.push(self.view_modal(modal, fs));
-        }
-
-        if let Some(toast) = &self.toast {
-            layers.push(toast_overlay(
-                &toast.title,
-                &toast.message,
-                toast.is_error,
-                fs,
-            ));
-        }
-
-        window_root(stack(layers).width(Length::Fill).height(Length::Fill)).into()
+        window_root(modal_host(shell, modal, toast, fs)).into()
     }
 
     fn view_header(&self, compact: bool, dense: bool, fs: f32) -> Element<'_, Message> {
@@ -1936,17 +2073,20 @@ impl NewsApp {
         }
 
         let height = fit_text(76.0, fs);
-        neu_raised_strong(header_col)
-            .width(Length::Fill)
-            .height(Length::Fixed(height))
-            .padding(iced::Padding {
+        live_panel(
+            header_col,
+            true,
+            self.live_resizing(),
+            Length::Fill,
+            Length::Fixed(height),
+            iced::Padding {
                 top: 12.0 + (height - 76.0) / 2.0,
                 right: if compact { 14.0 } else { 18.0 },
                 bottom: 6.0,
                 left: if compact { 16.0 } else { 20.0 },
-            })
-            .radius(ThemeTokens::CARD_RADIUS)
-            .into()
+            },
+            ThemeTokens::CARD_RADIUS,
+        )
     }
 
     fn view_sidebar(&self, compact: bool, fs: f32) -> Element<'_, Message> {
@@ -2182,12 +2322,15 @@ impl NewsApp {
             panel_col = panel_col.push(inspector);
         }
 
-        neu_raised_strong(panel_col)
-            .width(Length::Fixed(sidebar_w))
-            .height(Length::Fill)
-            .padding(pad)
-            .radius(ThemeTokens::PANEL_RADIUS)
-            .into()
+        live_panel(
+            panel_col,
+            true,
+            self.live_resizing(),
+            Length::Fixed(sidebar_w),
+            Length::Fill,
+            pad,
+            ThemeTokens::PANEL_RADIUS,
+        )
     }
 
     fn view_sidebar_separator(&self) -> Element<'_, Message> {
@@ -2268,11 +2411,15 @@ impl NewsApp {
         }
         sub_row = sub_row.push(neu_toggle(self.unread_only, Message::ToggleUnreadOnly));
 
-        let sub_header = neu_raised_soft(sub_row)
-            .width(Length::Fill)
-            .height(Length::Fixed((70.0 * fs.max(1.0)).round()))
-            .padding([8, 18])
-            .radius(ThemeTokens::CARD_RADIUS);
+        let sub_header = live_panel(
+            sub_row,
+            false,
+            self.live_resizing(),
+            Length::Fill,
+            Length::Fixed((70.0 * fs.max(1.0)).round()),
+            [8, 18],
+            ThemeTokens::CARD_RADIUS,
+        );
 
         // Compute responsive article list panel width
         let shell_margin = if compact { 14.0 } else { 20.0 };
@@ -2490,12 +2637,15 @@ impl NewsApp {
                 .into()
         };
 
-        neu_raised_strong(body)
-            .width(Length::Fixed(list_w))
-            .height(Length::Fill)
-            .padding(pad)
-            .radius(ThemeTokens::PANEL_RADIUS)
-            .into()
+        live_panel(
+            body,
+            true,
+            self.live_resizing(),
+            Length::Fixed(list_w),
+            Length::Fill,
+            pad,
+            ThemeTokens::PANEL_RADIUS,
+        )
     }
 
     fn view_detail_panel(&self, compact: bool, panel_w: f32, fs: f32) -> Element<'_, Message> {
@@ -2636,12 +2786,52 @@ impl NewsApp {
             .into()
         };
 
-        neu_raised_strong(body)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .padding(pad)
-            .radius(ThemeTokens::PANEL_RADIUS)
-            .into()
+        live_panel(
+            body,
+            true,
+            self.live_resizing(),
+            Length::Fill,
+            Length::Fill,
+            pad,
+            ThemeTokens::PANEL_RADIUS,
+        )
+    }
+
+    /// Modal footer: `leading` element, "Annulla", then the accent submit button
+    /// (`labels` = idle/busy text). Both buttons are disabled while the modal is busy.
+    fn modal_actions<'a>(
+        &self,
+        leading: impl Into<Element<'a, Message>>,
+        labels: (&'static str, &'static str),
+        submit_width: f32,
+        on_submit: Message,
+        fs: f32,
+    ) -> widget::Row<'a, Message> {
+        let (idle, busy) = labels;
+        row![
+            leading.into(),
+            neu_btn(
+                "Annulla",
+                Length::Fixed(fit_text(110.0, fs)),
+                42.0,
+                14.0,
+                scaled_px(13.0, fs),
+                false,
+                !self.modal_busy,
+                Some(Message::CloseModal),
+            ),
+            neu_btn(
+                if self.modal_busy { busy } else { idle },
+                Length::Fixed(fit_text(submit_width, fs)),
+                42.0,
+                14.0,
+                scaled_px(13.0, fs),
+                true,
+                !self.modal_busy,
+                Some(on_submit),
+            ),
+        ]
+        .spacing(10)
     }
 
     fn view_modal<'a>(&'a self, modal: &'a ModalState, fs: f32) -> Element<'a, Message> {
@@ -2676,34 +2866,13 @@ impl NewsApp {
                         .size(scaled_px(11.0, fs))
                         .color(TEXT_MUTED),
                     Space::new().height(Length::Fill),
-                    row![
+                    self.modal_actions(
                         Space::new().width(Length::Fill),
-                        neu_btn(
-                            "Annulla",
-                            Length::Fixed(fit_text(110.0, fs)),
-                            42.0,
-                            14.0,
-                            scaled_px(13.0, fs),
-                            false,
-                            !self.modal_busy,
-                            Some(Message::CloseModal),
-                        ),
-                        neu_btn(
-                            if self.modal_busy {
-                                "Aggiungo…"
-                            } else {
-                                "Aggiungi feed"
-                            },
-                            Length::Fixed(fit_text(140.0, fs)),
-                            42.0,
-                            14.0,
-                            scaled_px(13.0, fs),
-                            true,
-                            !self.modal_busy,
-                            Some(Message::SubmitAddFeed),
-                        ),
-                    ]
-                    .spacing(10),
+                        ("Aggiungi feed", "Aggiungo…"),
+                        140.0,
+                        Message::SubmitAddFeed,
+                        fs,
+                    ),
                 ]
                 .spacing(12)
                 .width(Length::Fill)
@@ -2754,30 +2923,13 @@ impl NewsApp {
                         .size(scaled_px(10.0, fs))
                         .color(TEXT_MUTED),
                     Space::new().height(Length::Fill),
-                    row![
+                    self.modal_actions(
                         Space::new().width(Length::Fill),
-                        neu_btn(
-                            "Annulla",
-                            Length::Fixed(fit_text(110.0, fs)),
-                            42.0,
-                            14.0,
-                            scaled_px(13.0, fs),
-                            false,
-                            !self.modal_busy,
-                            Some(Message::CloseModal),
-                        ),
-                        neu_btn(
-                            if self.modal_busy { "Salvo…" } else { "Salva" },
-                            Length::Fixed(fit_text(110.0, fs)),
-                            42.0,
-                            14.0,
-                            scaled_px(13.0, fs),
-                            true,
-                            !self.modal_busy,
-                            Some(Message::SubmitEditFeed),
-                        ),
-                    ]
-                    .spacing(10),
+                        ("Salva", "Salvo…"),
+                        110.0,
+                        Message::SubmitEditFeed,
+                        fs,
+                    ),
                 ]
                 .spacing(12)
                 .width(Length::Fill)
@@ -2794,34 +2946,13 @@ impl NewsApp {
                     .size(scaled_px(13.0, fs))
                     .color(ThemeTokens::MUTED),
                     Space::new().height(Length::Fill),
-                    row![
+                    self.modal_actions(
                         Space::new().width(Length::Fill),
-                        neu_btn(
-                            "Annulla",
-                            Length::Fixed(fit_text(110.0, fs)),
-                            42.0,
-                            14.0,
-                            scaled_px(13.0, fs),
-                            false,
-                            !self.modal_busy,
-                            Some(Message::CloseModal),
-                        ),
-                        neu_btn(
-                            if self.modal_busy {
-                                "Rimuovo…"
-                            } else {
-                                "Rimuovi"
-                            },
-                            Length::Fixed(fit_text(110.0, fs)),
-                            42.0,
-                            14.0,
-                            scaled_px(13.0, fs),
-                            true,
-                            !self.modal_busy,
-                            Some(Message::SubmitRemoveFeed),
-                        ),
-                    ]
-                    .spacing(10),
+                        ("Rimuovi", "Rimuovo…"),
+                        110.0,
+                        Message::SubmitRemoveFeed,
+                        fs,
+                    ),
                 ]
                 .spacing(20)
                 .width(Length::Fill)
@@ -2945,33 +3076,16 @@ impl NewsApp {
                         .spacing(10)
                         .align_y(Alignment::Center),
                         Space::new().height(Length::Fill),
-                        row![
+                        self.modal_actions(
                             text(format!("Versione {}", AppMeta::VERSION))
                                 .size(scaled_px(11.0, fs))
                                 .color(TEXT_MUTED)
                                 .width(Length::Fill),
-                            neu_btn(
-                                "Annulla",
-                                Length::Fixed(fit_text(110.0, fs)),
-                                42.0,
-                                14.0,
-                                scaled_px(13.0, fs),
-                                false,
-                                !self.modal_busy,
-                                Some(Message::CloseModal),
-                            ),
-                            neu_btn(
-                                if self.modal_busy { "Salvo…" } else { "Salva" },
-                                Length::Fixed(fit_text(110.0, fs)),
-                                42.0,
-                                14.0,
-                                scaled_px(13.0, fs),
-                                true,
-                                !self.modal_busy,
-                                Some(Message::SubmitSettings),
-                            ),
-                        ]
-                        .spacing(10)
+                            ("Salva", "Salvo…"),
+                            110.0,
+                            Message::SubmitSettings,
+                            fs,
+                        )
                         .align_y(Alignment::Center),
                     ]
                     .spacing(12)
@@ -2980,63 +3094,107 @@ impl NewsApp {
                     .into(),
                 )
             }
-            ModalState::LogViewer { path, text: log_t } => (
-                "Diagnostica",
-                "Log applicazione",
-                column![
-                    text(path.clone())
-                        .size(scaled_px(10.0, fs))
-                        .color(TEXT_MUTED),
-                    neu_inset(
-                        scrollable(
-                            text(if log_t.is_empty() {
-                                "Il log è vuoto."
-                            } else {
-                                log_t.as_str()
-                            })
+            ModalState::LogViewer {
+                path,
+                wrapped_lines,
+                scroll_y,
+                viewport_h,
+                ..
+            } => {
+                let line_px = scaled_px(10.0, fs);
+                let line_h = log_line_height(fs);
+                let log_body: Element<'a, Message> = if wrapped_lines.is_empty() {
+                    text("Il log è vuoto.")
+                        .size(line_px)
+                        .font(font_mono())
+                        .color(ThemeTokens::MUTED)
+                        .width(Length::Fill)
+                        .into()
+                } else {
+                    let total = wrapped_lines.len();
+                    let max_scroll = (total as f32 * line_h - *viewport_h).max(0.0);
+                    let clamped_y = scroll_y.clamp(0.0, max_scroll);
+                    let first = ((clamped_y / line_h).floor() as usize).saturating_sub(2);
+                    let visible = ((*viewport_h / line_h).ceil() as usize) + 5;
+                    let end = (first + visible).min(total);
+                    let start = first.min(end);
+
+                    let mut col = column![].spacing(0).width(Length::Fill);
+                    if start > 0 {
+                        col = col.push(Space::new().height(Length::Fixed(start as f32 * line_h)));
+                    }
+                    for line in &wrapped_lines[start..end] {
+                        col = col.push(
+                            container(
+                                text(line.as_str())
+                                    .size(line_px)
+                                    .wrapping(text::Wrapping::None)
+                                    .font(font_mono())
+                                    .color(ThemeTokens::MUTED),
+                            )
+                            .width(Length::Fill)
+                            .height(Length::Fixed(line_h))
+                            .align_y(Vertical::Center),
+                        );
+                    }
+                    let trailing = total.saturating_sub(end);
+                    if trailing > 0 {
+                        col =
+                            col.push(Space::new().height(Length::Fixed(trailing as f32 * line_h)));
+                    }
+                    col.into()
+                };
+
+                (
+                    "Diagnostica",
+                    "Log applicazione",
+                    column![
+                        text(path.clone())
                             .size(scaled_px(10.0, fs))
-                            .font(font_mono())
-                            .color(ThemeTokens::MUTED)
-                            .width(Length::Fill),
+                            .color(TEXT_MUTED),
+                        neu_inset(
+                            scrollable(log_body)
+                                .id(self.log_scroll_id.clone())
+                                .width(Length::Fill)
+                                .height(Length::Fill)
+                                .on_scroll(Message::LogScrolled)
+                                .style(styles::neu_scrollbar),
                         )
                         .width(Length::Fill)
                         .height(Length::Fill)
-                        .style(styles::neu_scrollbar),
-                    )
+                        .padding(12)
+                        .radius(ThemeTokens::CONTROL_RADIUS),
+                        row![
+                            Space::new().width(Length::Fill),
+                            neu_btn(
+                                "Copia",
+                                Length::Fixed(fit_text(100.0, fs)),
+                                38.0,
+                                14.0,
+                                scaled_px(12.0, fs),
+                                false,
+                                true,
+                                Some(Message::CopyLog),
+                            ),
+                            neu_btn(
+                                "Chiudi",
+                                Length::Fixed(fit_text(100.0, fs)),
+                                38.0,
+                                14.0,
+                                scaled_px(12.0, fs),
+                                false,
+                                true,
+                                Some(Message::CloseModal),
+                            ),
+                        ]
+                        .spacing(10),
+                    ]
+                    .spacing(10)
                     .width(Length::Fill)
                     .height(Length::Fill)
-                    .padding(12)
-                    .radius(ThemeTokens::CONTROL_RADIUS),
-                    row![
-                        Space::new().width(Length::Fill),
-                        neu_btn(
-                            "Copia",
-                            Length::Fixed(fit_text(100.0, fs)),
-                            38.0,
-                            14.0,
-                            scaled_px(12.0, fs),
-                            false,
-                            true,
-                            Some(Message::CopyLog),
-                        ),
-                        neu_btn(
-                            "Chiudi",
-                            Length::Fixed(fit_text(100.0, fs)),
-                            38.0,
-                            14.0,
-                            scaled_px(12.0, fs),
-                            false,
-                            true,
-                            Some(Message::CloseModal),
-                        ),
-                    ]
-                    .spacing(10),
-                ]
-                .spacing(10)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into(),
-            ),
+                    .into(),
+                )
+            }
         };
 
         modal_surface(
@@ -3049,6 +3207,64 @@ impl NewsApp {
             body,
         )
     }
+}
+
+/// Height of one row in the log viewer.
+fn log_line_height(font_scale: f32) -> f32 {
+    (scaled_px(10.0, font_scale) * 1.4).ceil()
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Write the latest wanted preferences.
+fn write_wanted_prefs(mgr: &SettingsManager, wanted: &Mutex<Settings>) -> Result<(), String> {
+    mgr.update(|s| copy_prefs(&lock(wanted), s))
+        .map(drop)
+        .map_err(|e| e.to_string())
+}
+
+impl Drop for NewsApp {
+    /// iced stops without `begin_shutdown` when it cannot draw the window (and `main`
+    /// then starts again with OpenGL): save what `begin_shutdown` would have saved.
+    fn drop(&mut self) {
+        if !self.shutting_down {
+            info!("Interfaccia chiusa senza arresto ordinato: salvo i dati");
+            self.stop_services();
+        }
+    }
+}
+
+/// Copy the preferences the main window changes directly into `to`.
+fn copy_prefs(from: &Settings, to: &mut Settings) {
+    to.show_unread_only = from.show_unread_only;
+    to.source_split_width = from.source_split_width;
+    to.window_width = from.window_width;
+    to.window_height = from.window_height;
+}
+
+/// Wrap raw log lines to at most `max_cols` monospace columns per visual row, counting wide
+/// characters (CJK, emoji) as two and tabs as eight like the text engine, so the log viewer can virtualize fixed-height rows
+/// without losing text.
+fn wrap_log_lines(lines: &[String], max_cols: usize) -> Vec<String> {
+    let limit = max_cols.max(16);
+    let mut out = Vec::with_capacity(lines.len());
+    for line in lines {
+        let mut start = 0usize;
+        let mut cols = 0usize;
+        for (idx, c) in line.char_indices() {
+            let width = if c == '\t' { 8 } else { c.width().unwrap_or(0) };
+            if cols + width > limit && idx > start {
+                out.push(line[start..idx].to_string());
+                start = idx;
+                cols = 0;
+            }
+            cols += width;
+        }
+        out.push(line[start..].to_string());
+    }
+    out
 }
 
 /// Async stream awaiting POSIX `SIGTERM` and `SIGINT` without any polling timer.
@@ -3243,6 +3459,109 @@ mod tests {
     }
 
     #[test]
+    fn preference_saves_always_end_with_the_latest_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(&dir, false);
+        let first = app.unread_only;
+
+        // A save started for the first toggle runs only after the second one.
+        let _ = app.update(Message::ToggleUnreadOnly);
+        let _ = app.update(Message::ToggleUnreadOnly);
+        write_wanted_prefs(&app.settings_mgr, &app.wanted_prefs).unwrap();
+        assert_eq!(app.settings_mgr.snapshot().show_unread_only, first);
+
+        // Saving the settings dialog meanwhile does not bring back an older filter.
+        let _ = app.update(Message::ToggleUnreadOnly);
+        let older = app.settings_mgr.snapshot();
+        let _ = app.update(Message::SettingsSaved(Ok(older)));
+        assert_eq!(app.settings.show_unread_only, !first);
+
+        // Closing writes what is still unsaved, and a save that runs late keeps it.
+        app.save_prefs_now();
+        write_wanted_prefs(&app.settings_mgr, &app.wanted_prefs).unwrap();
+        let on_disk = SettingsManager::new(app.paths.settings_file.clone());
+        assert_eq!(on_disk.snapshot().show_unread_only, !first);
+    }
+
+    #[test]
+    fn log_lines_wrap_by_their_width_on_screen() {
+        let lines = vec![
+            "a".repeat(40),
+            String::new(),
+            "日本".repeat(10),
+            "ab\tcd".to_string(),
+            "abcdefghij\tk".to_string(),
+        ];
+        let wrapped = wrap_log_lines(&lines, 16);
+        assert_eq!(
+            wrapped,
+            vec![
+                "a".repeat(16),
+                "a".repeat(16),
+                "a".repeat(8),
+                String::new(),
+                "日本".repeat(4),
+                "日本".repeat(4),
+                "日本".repeat(2),
+                "ab\tcd".to_string(),
+                "abcdefghij".to_string(),
+                "\tk".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn resizing_keeps_the_same_log_line_at_the_top() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(&dir, false);
+        let id = app.main_window.unwrap();
+        let _ = app.update(Message::WindowResized(id, Size::new(1920.0, 1000.0)));
+        let raw_lines: Vec<String> = (0..50)
+            .map(|i| format!("{i:03}{}", "x".repeat(120)))
+            .collect();
+        let columns = app.log_columns();
+        let wrapped_lines = wrap_log_lines(&raw_lines, columns);
+        let line_h = log_line_height(app.font_scale());
+        let top = wrapped_lines
+            .iter()
+            .position(|l| l.starts_with("020"))
+            .unwrap();
+        app.modal = Some(ModalState::LogViewer {
+            path: String::new(),
+            raw_lines,
+            wrapped_lines,
+            columns,
+            scroll_y: top as f32 * line_h,
+            viewport_h: 400.0,
+        });
+
+        let _ = app.update(Message::WindowResized(id, Size::new(560.0, 700.0)));
+        let Some(ModalState::LogViewer {
+            wrapped_lines,
+            columns: now,
+            scroll_y,
+            ..
+        }) = &app.modal
+        else {
+            panic!("the log stays open");
+        };
+        assert!(*now < columns);
+        let line_h = log_line_height(app.font_scale());
+        assert!(wrapped_lines[(*scroll_y / line_h) as usize].starts_with("020"));
+    }
+
+    #[test]
+    fn showing_the_window_at_its_size_is_not_a_resize() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(&dir, false);
+        let id = app.main_window.unwrap();
+        let _ = app.update(Message::WindowResized(id, app.window_size));
+        assert!(!app.live_resizing());
+        let _ = app.update(Message::WindowResized(id, Size::new(900.0, 600.0)));
+        assert!(app.live_resizing());
+    }
+
+    #[test]
     fn resizing_keeps_the_same_articles_on_screen() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = app_in(&dir, false);
@@ -3272,7 +3591,7 @@ mod tests {
 
         let _ = app.update(Message::RefreshAll);
         let _ = app.update(Message::RefreshAllCompleted(report(2, 0)));
-        assert_eq!(app.toast.unwrap().message, "2 feed aggiornati");
+        assert_eq!(app.toast.as_ref().unwrap().message, "2 feed aggiornati");
     }
 
     #[test]
@@ -3284,7 +3603,7 @@ mod tests {
         let mut app = app_in(&dir, false);
         let window = app.main_window.unwrap();
         let _ = app.update(Message::WindowOpened(window));
-        assert!(app.toast.unwrap().is_error);
+        assert!(app.toast.as_ref().unwrap().is_error);
     }
 
     #[test]

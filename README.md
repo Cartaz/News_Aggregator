@@ -1,6 +1,6 @@
 # News Aggregator
 
-Aggregatore desktop **RSS/Atom esclusivamente testuale** per Linux / KDE Plasma Wayland, scritto in **Rust** con interfaccia **Dark Neumorphism** (`iced::daemon` + `tiny-skia` su `wl_shm` tramite [`Cartaz/rust-suite-common`](https://github.com/Cartaz/rust-suite-common)).
+Aggregatore desktop **RSS/Atom esclusivamente testuale** per Linux / KDE Plasma Wayland, scritto in **Rust** con interfaccia **Dark Neumorphism** (`iced::daemon` disegnato dalla GPU con `wgpu` tramite [`Cartaz/rust-suite-common`](https://github.com/Cartaz/rust-suite-common)).
 
 ## Caratteristiche Principali
 
@@ -11,7 +11,8 @@ Aggregatore desktop **RSS/Atom esclusivamente testuale** per Linux / KDE Plasma 
 - **Persistenza a due velocità**: mutazioni catalogo (`add`/`remove`/`update_feed`) scritte atomicamente prima del commit; refresh e stato letto con debounce `2.0 s`, batching su `refresh_all` e flush obbligatorio su shutdown.
 - **HTTP moderno con fallback WAF pigro**: `reqwest` (`rustls`, `gzip`, `deflate`, `brotli`, connection pooling, conditional `ETag`/`Last-Modified` e HTTP `304`, limite streaming `10 MiB`, cancellazione istantanea via `CancellationToken`) con fallback pigro a `curl` solo su `403`/`503`, challenge Cloudflare o errori TLS. I certificati sono verificati contro le radici di sistema.
 - **Auto-discovery feed & favicon monocromatiche**: `<link rel="alternate">`, fallback `<a>` stesso sito, percorsi root standard, override Bloomberg / The Economist, cache favicon solo raster (`png`, `ico`, `gif`, `jpg`, massimo `1024×1024`; niente SVG o WebP), sentinella `.miss` (TTL `6 h`) e colorizzazione monocromatica `#FF6600` luminance-preserving.
-- **System Tray StatusNotifierItem & Close-to-Tray**: badge dinamico `64×64` ARGB32 (`0..99+` in `#FF6600` con contorno `#141414`), notifiche desktop D-Bus (`org.freedesktop.Notifications`) e chiusura finestra nel tray con rilascio completo del framebuffer Wayland (**~13 MiB PSS**).
+- **System Tray StatusNotifierItem & Close-to-Tray**: badge dinamico `64×64` ARGB32 (`0..99+` in `#FF6600` con contorno `#141414`), notifiche desktop D-Bus (`org.freedesktop.Notifications`) e chiusura finestra nel tray con rilascio della finestra e della GPU (**~25 MiB PSS** dopo la chiusura, **~14 MiB** se avviata già nel tray).
+- **Disegno su GPU sotto gli 8,3 ms (120 Hz)**: usa Vulkan. Se Vulkan non trova una scheda video, l'app riparte da sola con OpenGL. `WGPU_BACKEND=gl` (o `vulkan`) forza la scelta.
 
 ## Architettura Workspace
 
@@ -91,6 +92,18 @@ cargo build --release --locked
 | Thread OS (finestra / tray) | `22` | **`8 / 5`** | **-64% / -77%** |
 | CPU idle (finestra aperta) | `12.5%` | **`0.00%`** | **0% idle** |
 | Spazio su disco (`.venv` vs binario `--release`) | `492 MiB` | **`13 MiB`** | **37.8× più leggero** |
+
+## Disegno su GPU (1920×1052, Intel Arc)
+
+| Metrica | v2.1.1 (`tiny-skia`, CPU) | `wgpu` (Vulkan) |
+|---|---:|---:|
+| Interazioni rapide sotto 8,334 ms (p99) | 8/20 (peggiore `16.1 ms`) | **20/20** |
+| RAM finestra aperta (`Pss`) | `38.0 MiB` | **`30.0 MiB`** |
+| RAM in tray dopo la chiusura (`Pss`) | `20.7 MiB` | `25.5 MiB` |
+| RAM avvio nel tray (`Pss`) | `13.6 MiB` | `13.8 MiB` |
+| Binario `--release` | `16.5 MB` | `20.4 MB` |
+
+RAM misurata in KWin virtuale con gli stessi dati. In tray restano in memoria le parti del programma usate per disegnare: il sistema le può liberare se serve.
 
 ## Licenza
 

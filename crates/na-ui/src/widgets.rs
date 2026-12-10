@@ -1,10 +1,17 @@
 //! Dark Neumorphism widgets shared by the application views.
 
+use iced::advanced::layout::{self, Layout};
+use iced::advanced::renderer;
+use iced::advanced::widget::{Operation, Tree, tree};
+use iced::advanced::{Clipboard, Shell, Widget};
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{
     self, Space, button, column, container, mouse_area, opaque, row, text, text_input,
 };
-use iced::{Alignment, Background, Border, Color, Element, Font, Length, Shadow, font};
+use iced::{
+    Alignment, Background, Border, Color, Element, Event, Font, Length, Point, Rectangle, Shadow,
+    Size, Vector, font, mouse, window,
+};
 use na_core::constants::UIConstraints;
 use suite_ui::{
     NeuKind, NeuSurface, ThemeTokens, neu_inset, neu_raised_soft, neu_raised_strong, styles,
@@ -14,6 +21,9 @@ pub const TEXT_MUTED: Color = Color::from_rgb(90.0 / 255.0, 90.0 / 255.0, 90.0 /
 pub const LINE: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.04);
 pub const ACCENT_BORDER: Color = Color::from_rgba(1.0, 0.4, 0.0, 0.24);
 pub const ACCENT_LINE: Color = Color::from_rgba(1.0, 0.4, 0.0, 0.16);
+/// Translucent dark scrim behind centered modal dialogs. Rendered by `ModalHost`
+/// as 4 hollow edge quads around the opaque modal panel interior to skip occluded
+/// fragment overdraw behind the dialog.
 pub const MODAL_BACKDROP: Color = Color::from_rgba(0.0, 0.0, 0.0, 0.56);
 
 pub fn font_semibold() -> Font {
@@ -271,6 +281,213 @@ pub fn neu_text_field<'a, Message: Clone + 'a>(
     .into()
 }
 
+/// Lightweight vector-bevel panel matching `NeuSurface`'s exact `Tree` shape
+/// (`tag = content.tag()`, `children = [Tree::new(&content)]`) so toggling between
+/// `NeuSurface` and `FlatPanel` preserves all child widget state (scroll offsets,
+/// focused inputs, and `cosmic-text` paragraph caches).
+struct FlatPanel<'a, Message> {
+    content: Element<'a, Message>,
+    width: Length,
+    height: Length,
+    padding: iced::Padding,
+    radius: f32,
+}
+
+impl<Message> Widget<Message, iced::Theme, iced::Renderer> for FlatPanel<'_, Message> {
+    fn tag(&self) -> tree::Tag {
+        self.content.as_widget().tag()
+    }
+
+    fn state(&self) -> tree::State {
+        self.content.as_widget().state()
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(self.width, self.height)
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        layout::padded(limits, self.width, self.height, self.padding, |inner| {
+            self.content
+                .as_widget_mut()
+                .layout(&mut tree.children[0], renderer, inner)
+        })
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        if let Some(child_layout) = layout.children().next() {
+            self.content.as_widget_mut().operate(
+                &mut tree.children[0],
+                child_layout,
+                renderer,
+                operation,
+            );
+        }
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        if let Some(child_layout) = layout.children().next() {
+            self.content.as_widget_mut().update(
+                &mut tree.children[0],
+                event,
+                child_layout,
+                cursor,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            );
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        layout
+            .children()
+            .next()
+            .map(|child_layout| {
+                self.content.as_widget().mouse_interaction(
+                    &tree.children[0],
+                    child_layout,
+                    cursor,
+                    viewport,
+                    renderer,
+                )
+            })
+            .unwrap_or_default()
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &iced::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        use iced::advanced::Renderer as _;
+
+        renderer.fill_quad(
+            renderer::Quad {
+                bounds: layout.bounds(),
+                border: Border {
+                    color: ThemeTokens::DIVIDER,
+                    width: 1.0,
+                    radius: self.radius.into(),
+                },
+                shadow: Shadow::default(),
+                snap: false,
+            },
+            Background::Color(ThemeTokens::SURFACE),
+        );
+
+        if let Some(child_layout) = layout.children().next() {
+            self.content.as_widget().draw(
+                &tree.children[0],
+                renderer,
+                theme,
+                style,
+                child_layout,
+                cursor,
+                viewport,
+            );
+        }
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<iced::advanced::overlay::Element<'b, Message, iced::Theme, iced::Renderer>> {
+        let child_layout = layout.children().next()?;
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            child_layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+}
+
+/// Panel surface that renders full Gaussian SDF shadows at rest, and a zero-allocation
+/// vector bevel (`FlatPanel`) during active sidebar dragging or live window resizing, so
+/// intermediate frames never thrash `SHADOW_CACHE`, while preserving child `Tree` state
+/// across toggles.
+pub fn live_panel<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    strong: bool,
+    live_resizing: bool,
+    width: Length,
+    height: Length,
+    padding: impl Into<iced::Padding>,
+    radius: f32,
+) -> Element<'a, Message> {
+    if live_resizing {
+        Element::new(FlatPanel {
+            content: content.into(),
+            width,
+            height,
+            padding: padding.into(),
+            radius,
+        })
+    } else if strong {
+        neu_raised_strong(content)
+            .width(width)
+            .height(height)
+            .padding(padding)
+            .radius(radius)
+            .into()
+    } else {
+        neu_raised_soft(content)
+            .width(width)
+            .height(height)
+            .padding(padding)
+            .radius(radius)
+            .into()
+    }
+}
+
 /// Horizontal 1px subtle divider matching `Theme.line`.
 pub fn divider_line<'a, Message: 'a>(visible: bool) -> Element<'a, Message> {
     let color = if visible { LINE } else { Color::TRANSPARENT };
@@ -284,7 +501,19 @@ pub fn divider_line<'a, Message: 'a>(visible: bool) -> Element<'a, Message> {
         .into()
 }
 
-/// Modal backdrop + centered dark neumorphic dialog.
+/// Size of the dialog drawn by `modal_surface` in a window of the given size.
+pub fn modal_panel_size(window: Size) -> Size {
+    Size::new(
+        (window.width - 80.0).clamp(320.0, 620.0),
+        (window.height - 80.0).clamp(300.0, 650.0),
+    )
+}
+
+/// Centered dark neumorphic modal dialog.
+///
+/// The translucent `MODAL_BACKDROP` scrim around the dialog is painted by
+/// `ModalHost` as 4 hollow edge quads around the opaque panel core so clicks
+/// inside the dialog never trigger fullscreen scrim alpha-blending.
 pub fn modal_surface<'a, Message: Clone + 'a>(
     eyebrow: &str,
     title: &str,
@@ -294,8 +523,10 @@ pub fn modal_surface<'a, Message: Clone + 'a>(
     close_msg: Message,
     body: Element<'a, Message>,
 ) -> Element<'a, Message> {
-    let panel_w = (window_w - 80.0).clamp(320.0, 620.0);
-    let panel_h = (window_h - 80.0).clamp(300.0, 650.0);
+    let Size {
+        width: panel_w,
+        height: panel_h,
+    } = modal_panel_size(Size::new(window_w, window_h));
 
     let header = row![
         column![
@@ -339,11 +570,7 @@ pub fn modal_surface<'a, Message: Clone + 'a>(
             .width(Length::Fill)
             .height(Length::Fill)
             .align_x(Horizontal::Center)
-            .align_y(Vertical::Center)
-            .style(|_| container::Style {
-                background: Some(Background::Color(MODAL_BACKDROP)),
-                ..Default::default()
-            }),
+            .align_y(Vertical::Center),
     )
     .on_press(close_msg)
     .into()
@@ -458,9 +685,384 @@ fn char_width_ratio(c: char) -> f32 {
     }
 }
 
+/// Root layer container for `[shell, modal, toast]`.
+///
+/// - Preserves `shell`'s widget `Tree` state (scroll offsets, inputs) across modal open/close.
+/// - Paints the translucent `MODAL_BACKDROP` scrim as 4 hollow edge quads around the opaque
+///   modal panel interior to avoid occluded fragment overdraw behind the dialog.
+/// - Sends events only to the top layer (the dialog when one is open), so the hidden
+///   shell does no work; operations reach every shown layer.
+/// - Draws the toast in its own bottom-right layer.
+pub struct ModalHost<'a, Message> {
+    children: [Element<'a, Message>; 3],
+    has_modal: bool,
+    has_toast: bool,
+    toast_size: Size,
+}
+
+pub fn modal_host<'a, Message: 'a>(
+    shell: impl Into<Element<'a, Message>>,
+    modal: Option<Element<'a, Message>>,
+    toast: Option<Element<'a, Message>>,
+    font_scale: f32,
+) -> ModalHost<'a, Message> {
+    let has_modal = modal.is_some();
+    let has_toast = toast.is_some();
+    // Match `toast_overlay` dimensions + shadow/padding margin in bottom-right corner.
+    let toast_size = Size::new(
+        fit_text(330.0, font_scale) + 56.0,
+        fit_text(86.0, font_scale) + 56.0,
+    );
+    ModalHost {
+        children: [
+            shell.into(),
+            modal.unwrap_or_else(|| Space::new().into()),
+            toast.unwrap_or_else(|| Space::new().into()),
+        ],
+        has_modal,
+        has_toast,
+        toast_size,
+    }
+}
+
+impl<Message> Widget<Message, iced::Theme, iced::Renderer> for ModalHost<'_, Message> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::stateless()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::None
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        self.children.iter().map(Tree::new).collect()
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(&self.children);
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Fill)
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let size = limits.max();
+        let full = layout::Limits::new(Size::ZERO, size);
+        let shell_node =
+            self.children[0]
+                .as_widget_mut()
+                .layout(&mut tree.children[0], renderer, &full);
+        let modal_node = if self.has_modal {
+            self.children[1]
+                .as_widget_mut()
+                .layout(&mut tree.children[1], renderer, &full)
+        } else {
+            layout::Node::new(Size::ZERO)
+        };
+        let toast_node = if self.has_toast {
+            self.children[2]
+                .as_widget_mut()
+                .layout(&mut tree.children[2], renderer, &full)
+        } else {
+            layout::Node::new(Size::ZERO)
+        };
+        layout::Node::with_children(size, vec![shell_node, modal_node, toast_node])
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        // Every shown layer, so scroll and focus tasks reach the shell under a dialog.
+        let shown = [true, self.has_modal, self.has_toast];
+        for (((child, state), child_layout), _) in self
+            .children
+            .iter_mut()
+            .zip(&mut tree.children)
+            .zip(layout.children())
+            .zip(shown)
+            .filter(|(_, shown)| *shown)
+        {
+            child
+                .as_widget_mut()
+                .operate(state, child_layout, renderer, operation);
+        }
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        let active = if self.has_modal { 1 } else { 0 };
+        if let Some(child_layout) = layout.children().nth(active) {
+            self.children[active].as_widget_mut().update(
+                &mut tree.children[active],
+                event,
+                child_layout,
+                cursor,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            );
+        }
+        // Under a dialog the shell only learns that the pointer is gone and that buttons
+        // were released, so nothing behind the dialog stays hovered or grabbed.
+        if self.has_modal
+            && matches!(
+                event,
+                Event::Window(window::Event::RedrawRequested(_))
+                    | Event::Mouse(mouse::Event::ButtonReleased(_) | mouse::Event::CursorLeft)
+            )
+            && let Some(shell_layout) = layout.children().next()
+        {
+            self.children[0].as_widget_mut().update(
+                &mut tree.children[0],
+                event,
+                shell_layout,
+                mouse::Cursor::Unavailable,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            );
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        let active = if self.has_modal { 1 } else { 0 };
+        layout
+            .children()
+            .nth(active)
+            .map(|child_layout| {
+                self.children[active].as_widget().mouse_interaction(
+                    &tree.children[active],
+                    child_layout,
+                    cursor,
+                    viewport,
+                    renderer,
+                )
+            })
+            .unwrap_or_default()
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &iced::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        use iced::advanced::Renderer as _;
+
+        let mut layouts = layout.children();
+        let shell_layout = layouts.next();
+        let modal_layout = layouts.next();
+        let toast_layout = layouts.next();
+
+        if let Some(sl) = shell_layout {
+            self.children[0].as_widget().draw(
+                &tree.children[0],
+                renderer,
+                theme,
+                style,
+                sl,
+                cursor,
+                viewport,
+            );
+        }
+
+        // The dialog panel: `modal_surface` is a full-window container around it.
+        if let Some(pb) = modal_layout
+            .filter(|_| self.has_modal)
+            .and_then(|ml| ml.children().next())
+            .map(|panel| panel.bounds())
+        {
+            let inset = ThemeTokens::PANEL_RADIUS + 2.0;
+            let ix = (pb.x + inset).ceil();
+            let iy = (pb.y + inset).ceil();
+            let ir = (pb.x + pb.width - inset).floor();
+            let ib = (pb.y + pb.height - inset).floor();
+            let scrim = Background::Color(MODAL_BACKDROP);
+            let fill_strip = |r: &mut iced::Renderer, bounds: Rectangle| {
+                if bounds.width > 0.0 && bounds.height > 0.0 {
+                    r.fill_quad(
+                        renderer::Quad {
+                            bounds,
+                            border: Border::default(),
+                            shadow: Shadow::default(),
+                            snap: false,
+                        },
+                        scrim,
+                    );
+                }
+            };
+
+            renderer.with_layer(*viewport, |renderer| {
+                // 4 hollow scrim strips around the opaque modal panel interior to
+                // avoid unnecessary fragment overdraw behind the dialog.
+                fill_strip(
+                    renderer,
+                    Rectangle::new(
+                        Point::new(viewport.x, viewport.y),
+                        Size::new(viewport.width, iy - viewport.y),
+                    ),
+                );
+                fill_strip(
+                    renderer,
+                    Rectangle::new(
+                        Point::new(viewport.x, ib),
+                        Size::new(viewport.width, viewport.y + viewport.height - ib),
+                    ),
+                );
+                fill_strip(
+                    renderer,
+                    Rectangle::new(
+                        Point::new(viewport.x, iy),
+                        Size::new(ix - viewport.x, ib - iy),
+                    ),
+                );
+                fill_strip(
+                    renderer,
+                    Rectangle::new(
+                        Point::new(ir, iy),
+                        Size::new(viewport.x + viewport.width - ir, ib - iy),
+                    ),
+                );
+                if let Some(ml) = modal_layout {
+                    self.children[1].as_widget().draw(
+                        &tree.children[1],
+                        renderer,
+                        theme,
+                        style,
+                        ml,
+                        cursor,
+                        viewport,
+                    );
+                }
+            });
+        }
+
+        // Only the toast corner is its own layer.
+        if self.has_toast
+            && let Some(tl) = toast_layout
+        {
+            let toast_bounds = Rectangle::new(
+                Point::new(
+                    (viewport.x + viewport.width - self.toast_size.width).max(viewport.x),
+                    (viewport.y + viewport.height - self.toast_size.height).max(viewport.y),
+                ),
+                Size::new(
+                    self.toast_size.width.min(viewport.width),
+                    self.toast_size.height.min(viewport.height),
+                ),
+            );
+            renderer.with_layer(toast_bounds, |renderer| {
+                self.children[2].as_widget().draw(
+                    &tree.children[2],
+                    renderer,
+                    theme,
+                    style,
+                    tl,
+                    cursor,
+                    viewport,
+                );
+            });
+        }
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<iced::advanced::overlay::Element<'b, Message, iced::Theme, iced::Renderer>> {
+        let active = if self.has_modal { 1 } else { 0 };
+        let child_layout = layout.children().nth(active)?;
+        self.children[active].as_widget_mut().overlay(
+            &mut tree.children[active],
+            child_layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+}
+
+impl<'a, Message: 'a> From<ModalHost<'a, Message>> for Element<'a, Message> {
+    fn from(host: ModalHost<'a, Message>) -> Self {
+        Self::new(host)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{elide_right, fit_text};
+
+    #[test]
+    fn live_panel_keeps_the_inner_state_when_the_shadow_changes() {
+        use super::live_panel;
+        use iced::Length;
+        use iced::advanced::widget::Tree;
+        use iced::widget::text_input;
+
+        type InputState =
+            text_input::State<<iced::Renderer as iced::advanced::text::Renderer>::Paragraph>;
+
+        let panel = |live_resizing| -> iced::Element<'static, ()> {
+            live_panel(
+                text_input("placeholder", "hello"),
+                true,
+                live_resizing,
+                Length::Fill,
+                Length::Fill,
+                12,
+                14.0,
+            )
+        };
+        fn input(tree: &mut Tree) -> &mut InputState {
+            tree.children[0].state.downcast_mut()
+        }
+
+        let mut tree = Tree::new(panel(false));
+        input(&mut tree).focus();
+
+        for live_resizing in [true, false] {
+            tree.diff(panel(live_resizing));
+            assert!(
+                input(&mut tree).is_focused(),
+                "live_resizing = {live_resizing}"
+            );
+        }
+    }
 
     #[test]
     fn boxes_grow_only_with_the_chosen_text_size() {

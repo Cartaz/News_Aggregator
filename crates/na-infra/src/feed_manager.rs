@@ -170,6 +170,15 @@ impl FeedManager {
         let _ = self.events.send(event);
     }
 
+    /// Announce that a refresh was abandoned and return the matching error.
+    fn refresh_cancelled(&self, source_id: &str, url: &str) -> FeedError {
+        self.emit(FeedEvent::FeedRefreshCancelled {
+            source_id: source_id.to_string(),
+            url: url.to_string(),
+        });
+        FeedError::Cancelled
+    }
+
     pub fn set_max_items_per_feed(&self, limit: usize) -> Result<(), FeedError> {
         if !(1..=FeedDefaults::MAX_SUPPORTED_ITEMS_PER_FEED).contains(&limit) {
             return Err(FeedError::Generic(
@@ -767,11 +776,7 @@ impl FeedManager {
         let (result, retry_at) = match fetched {
             Ok(fetched) => fetched,
             Err(FeedError::Cancelled) => {
-                self.emit(FeedEvent::FeedRefreshCancelled {
-                    source_id: source_id.to_string(),
-                    url: source.url.clone(),
-                });
-                return Err(FeedError::Cancelled);
+                return Err(self.refresh_cancelled(source_id, &source.url));
             }
             Err(err) => {
                 let stale = {
@@ -791,11 +796,7 @@ impl FeedManager {
                     }
                 };
                 if stale {
-                    self.emit(FeedEvent::FeedRefreshCancelled {
-                        source_id: source_id.to_string(),
-                        url: source.url.clone(),
-                    });
-                    return Err(FeedError::Cancelled);
+                    return Err(self.refresh_cancelled(source_id, &source.url));
                 }
                 self.emit(FeedEvent::FeedRefreshFailed {
                     source_id: source_id.to_string(),
@@ -807,11 +808,7 @@ impl FeedManager {
         };
 
         if cancel.is_cancelled() {
-            self.emit(FeedEvent::FeedRefreshCancelled {
-                source_id: source_id.to_string(),
-                url: source.url.clone(),
-            });
-            return Err(FeedError::Cancelled);
+            return Err(self.refresh_cancelled(source_id, &source.url));
         }
 
         let visible_items = if result.not_modified {
@@ -889,11 +886,7 @@ impl FeedManager {
         };
 
         let Some((committed_source, brand_new, first_fetch)) = commit else {
-            self.emit(FeedEvent::FeedRefreshCancelled {
-                source_id: source_id.to_string(),
-                url: source.url.clone(),
-            });
-            return Err(FeedError::Cancelled);
+            return Err(self.refresh_cancelled(source_id, &source.url));
         };
 
         self.schedule_flush();
@@ -977,9 +970,8 @@ impl FeedManager {
                 if token.is_cancelled() {
                     return (sid, url, Err(FeedError::Cancelled));
                 }
-                let _permit = match permit_sem.acquire_owned().await {
-                    Ok(p) => p,
-                    Err(_) => return (sid, url, Err(FeedError::Cancelled)),
+                let Ok(_permit) = permit_sem.acquire_owned().await else {
+                    return (sid, url, Err(FeedError::Cancelled));
                 };
                 let res = mgr.refresh(&sid, token).await;
                 (sid, url, res)

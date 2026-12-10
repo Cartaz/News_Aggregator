@@ -1,15 +1,16 @@
 //! News Aggregator — Native Rust Dark Neumorphism desktop application.
 //!
-//! Uses `iced::daemon` (`tiny-skia` on Wayland `wl_shm`) with bounded thread pools
-//! (`TOKIO_WORKER_THREADS=2`, `MALLOC_ARENA_MAX=2`) for
-//! minimal idle PSS (<= 35 MiB open, <= 14 MiB hidden in system tray).
+//! Uses `iced::daemon` drawn by `wgpu` (Vulkan, or OpenGL when Vulkan finds no GPU) on
+//! Wayland/X11 and bounded thread pools (`TOKIO_WORKER_THREADS=2`, `MALLOC_ARENA_MAX=2`)
+//! for frames under 8.334 ms (120 Hz) and a small memory footprint.
 
 mod app;
 mod icons;
 mod widgets;
 
 use std::cell::RefCell;
-use std::process::ExitCode;
+use std::os::unix::process::CommandExt;
+use std::process::{Command, ExitCode};
 use std::time::Instant;
 
 use app::{AppFlags, NewsApp};
@@ -61,17 +62,41 @@ fn run_core_benchmark() {
     );
 }
 
+/// Set when the app starts itself again with OpenGL.
+const OPENGL_RESTART: &str = "NEWS_AGGREGATOR_OPENGL";
+
 fn main() -> ExitCode {
-    // Bound worker thread pools BEFORE iced and tokio initialize.
+    // Unless told otherwise, wgpu starts OpenGL next to Vulkan, and OpenGL keeps Mesa's LLVM
+    // and gallium loaded (about 18 MiB) for as long as the app runs, even in the tray.
+    // Without a GPU Vulkan driver the app starts again with OpenGL: Mesa's CPU Vulkan driver
+    // (lavapipe) must not win over a GPU that only OpenGL can use.
+    let opengl_restart = std::env::var_os(OPENGL_RESTART).is_some();
+    let vulkan_first = !opengl_restart && std::env::var_os("WGPU_BACKEND").is_none();
+    let gpu_defaults: &[(&'static str, &str)] = if opengl_restart {
+        // OpenGL, or as a last resort a CPU Vulkan driver.
+        &[("WGPU_BACKEND", "gl,vulkan")]
+    } else if vulkan_first {
+        &[
+            ("WGPU_BACKEND", "vulkan"),
+            ("VK_LOADER_DRIVERS_DISABLE", "*lvp_icd*"),
+        ]
+    } else {
+        &[]
+    };
+    // Bound worker thread pools too. Programs the app opens do not inherit these defaults.
+    let defaults = [("TOKIO_WORKER_THREADS", "2"), ("MALLOC_ARENA_MAX", "2")];
+    let mut own_env = Vec::new();
     // SAFETY: invoked at the very beginning of `main()` before spawning any threads.
     unsafe {
-        if std::env::var_os("TOKIO_WORKER_THREADS").is_none() {
-            std::env::set_var("TOKIO_WORKER_THREADS", "2");
-        }
-        if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
-            std::env::set_var("MALLOC_ARENA_MAX", "2");
+        std::env::remove_var(OPENGL_RESTART);
+        for &(name, value) in gpu_defaults.iter().chain(&defaults) {
+            if std::env::var_os(name).is_none() {
+                std::env::set_var(name, value);
+                own_env.push(name);
+            }
         }
     }
+    na_infra::desktop::set_app_only_env(own_env.clone());
 
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--bench-core") {
@@ -121,6 +146,22 @@ fn main() -> ExitCode {
         .run();
     match outcome {
         Ok(()) => ExitCode::SUCCESS,
+        Err(iced::Error::GraphicsCreationFailed(err)) if vulkan_first => {
+            eprintln!("Vulkan non disponibile ({err}): riavvio con OpenGL.");
+            // The window was being opened, so the new process must show it. `/proc/self/exe`
+            // still works if the binary was replaced since the start.
+            let mut restart = Command::new("/proc/self/exe");
+            restart
+                .arg0(args.first().map_or("news-aggregator", String::as_str))
+                .args(args.iter().skip(1).filter(|a| *a != "--start-hidden"))
+                .env(OPENGL_RESTART, "1");
+            for name in own_env {
+                restart.env_remove(name);
+            }
+            let err = restart.exec();
+            eprintln!("Interfaccia non avviata: {err}");
+            ExitCode::FAILURE
+        }
         Err(err) => {
             eprintln!("Interfaccia non avviata: {err}");
             ExitCode::FAILURE
