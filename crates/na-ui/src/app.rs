@@ -95,6 +95,8 @@ pub enum ModalState {
         path: String,
         raw_lines: Vec<String>,
         wrapped_lines: Vec<String>,
+        /// Columns `wrapped_lines` were wrapped at.
+        columns: usize,
         scroll_y: f32,
         viewport_h: f32,
     },
@@ -225,6 +227,7 @@ pub struct NewsApp {
     all_articles: Vec<ArticleRowData>,
     visible_articles: Vec<ArticleRowData>,
     article_scroll_id: widget::Id,
+    log_scroll_id: widget::Id,
     detail_scroll_id: widget::Id,
     article_scroll_y: f32,
     article_viewport_h: f32,
@@ -321,6 +324,7 @@ impl NewsApp {
             all_articles: Vec::new(),
             visible_articles: Vec::new(),
             article_scroll_id: widget::Id::unique(),
+            log_scroll_id: widget::Id::unique(),
             detail_scroll_id: widget::Id::unique(),
             article_scroll_y: 0.0,
             article_viewport_h: 650.0,
@@ -770,6 +774,45 @@ impl NewsApp {
         )
     }
 
+    /// Wrap the open log for the current window width, keeping the same line at the top.
+    /// `old_line_h` is the row height before the resize: the text scale follows the width.
+    fn rewrap_log(&mut self, old_line_h: f32) -> Task<Message> {
+        let to = self.log_columns();
+        let line_h = log_line_height(self.font_scale());
+        let Some(ModalState::LogViewer {
+            raw_lines,
+            wrapped_lines,
+            columns,
+            scroll_y,
+            ..
+        }) = &mut self.modal
+        else {
+            return Task::none();
+        };
+        if raw_lines.is_empty() || (*columns == to && old_line_h == line_h) {
+            return Task::none();
+        }
+        let top = (*scroll_y / old_line_h).floor() as usize;
+        let (mut old_rows, mut new_rows) = (0, 0);
+        for line in raw_lines.iter().map(std::slice::from_ref) {
+            old_rows += wrap_log_lines(line, *columns).len();
+            if old_rows > top {
+                break;
+            }
+            new_rows += wrap_log_lines(line, to).len();
+        }
+        *wrapped_lines = wrap_log_lines(raw_lines, to);
+        *columns = to;
+        *scroll_y = new_rows as f32 * line_h;
+        operation::scroll_to(
+            self.log_scroll_id.clone(),
+            scrollable::AbsoluteOffset {
+                x: 0.0,
+                y: *scroll_y,
+            },
+        )
+    }
+
     /// Characters that fit on one line of the log viewer.
     fn log_columns(&self) -> usize {
         let panel_w = modal_panel_size(self.window_size).width;
@@ -828,6 +871,13 @@ impl NewsApp {
             return iced::exit();
         }
         self.shutting_down = true;
+        self.stop_services();
+        info!("Shutdown pulito completato");
+        iced::exit()
+    }
+
+    /// Save everything and stop background work, before the app quits.
+    fn stop_services(&mut self) {
         self.save_prefs_now();
         if let Some(cancel) = self.refresh_cancel.take() {
             cancel.cancel();
@@ -837,8 +887,6 @@ impl NewsApp {
         if let Some(tray) = self.tray.as_mut() {
             tray.shutdown();
         }
-        info!("Shutdown pulito completato");
-        iced::exit()
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -864,22 +912,14 @@ impl NewsApp {
                     && size.width >= 200.0
                     && size.height >= 200.0
                 {
+                    let old_log_line_h = log_line_height(self.font_scale());
                     let old_pitch = self.row_pitch();
                     let row = *self
                         .resize_anchor_row
                         .get_or_insert(self.article_scroll_y / old_pitch);
                     self.window_size = size;
                     self.window_resizing = true;
-                    let max_cols = self.log_columns();
-                    if let Some(ModalState::LogViewer {
-                        raw_lines,
-                        wrapped_lines,
-                        ..
-                    }) = &mut self.modal
-                        && !raw_lines.is_empty()
-                    {
-                        *wrapped_lines = wrap_log_lines(raw_lines, max_cols);
-                    }
+                    let log_task = self.rewrap_log(old_log_line_h);
                     self.geometry_gen += 1;
                     let gen_id = self.geometry_gen;
                     let settle_task = Task::perform(
@@ -889,7 +929,11 @@ impl NewsApp {
                         },
                         Message::GeometrySettled,
                     );
-                    return Task::batch([settle_task, self.keep_article_scroll(row, old_pitch)]);
+                    return Task::batch([
+                        settle_task,
+                        self.keep_article_scroll(row, old_pitch),
+                        log_task,
+                    ]);
                 }
                 Task::none()
             }
@@ -1237,6 +1281,7 @@ impl NewsApp {
                     path: log_path.display().to_string(),
                     raw_lines: Vec::new(),
                     wrapped_lines: vec!["Caricamento log…".to_string()],
+                    columns: max_cols,
                     scroll_y: 0.0,
                     viewport_h: 420.0,
                 });
@@ -1260,6 +1305,7 @@ impl NewsApp {
                         path,
                         raw_lines,
                         wrapped_lines,
+                        columns: now_cols,
                         scroll_y: 0.0,
                         viewport_h,
                     });
@@ -1526,7 +1572,10 @@ impl NewsApp {
 
             Message::CopyLog => {
                 let text = match &self.modal {
-                    Some(ModalState::LogViewer { raw_lines, .. }) => raw_lines.join("\n"),
+                    // Nothing loaded yet: keep what is on the clipboard.
+                    Some(ModalState::LogViewer { raw_lines, .. }) if !raw_lines.is_empty() => {
+                        raw_lines.join("\n")
+                    }
                     _ => return Task::none(),
                 };
                 let ok = arboard::Clipboard::new()
@@ -3053,7 +3102,7 @@ impl NewsApp {
                 ..
             } => {
                 let line_px = scaled_px(10.0, fs);
-                let line_h = (line_px * 1.4).ceil();
+                let line_h = log_line_height(fs);
                 let log_body: Element<'a, Message> = if wrapped_lines.is_empty() {
                     text("Il log è vuoto.")
                         .size(line_px)
@@ -3105,6 +3154,7 @@ impl NewsApp {
                             .color(TEXT_MUTED),
                         neu_inset(
                             scrollable(log_body)
+                                .id(self.log_scroll_id.clone())
                                 .width(Length::Fill)
                                 .height(Length::Fill)
                                 .on_scroll(Message::LogScrolled)
@@ -3159,6 +3209,11 @@ impl NewsApp {
     }
 }
 
+/// Height of one row in the log viewer.
+fn log_line_height(font_scale: f32) -> f32 {
+    (scaled_px(10.0, font_scale) * 1.4).ceil()
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -3176,8 +3231,7 @@ impl Drop for NewsApp {
     fn drop(&mut self) {
         if !self.shutting_down {
             info!("Interfaccia chiusa senza arresto ordinato: salvo i dati");
-            self.save_prefs_now();
-            self.feed_mgr.close();
+            self.stop_services();
         }
     }
 }
@@ -3191,7 +3245,7 @@ fn copy_prefs(from: &Settings, to: &mut Settings) {
 }
 
 /// Wrap raw log lines to at most `max_cols` monospace columns per visual row, counting wide
-/// characters (CJK, emoji) as two, so the log viewer can virtualize fixed-height rows
+/// characters (CJK, emoji) as two and tabs as eight like the text engine, so the log viewer can virtualize fixed-height rows
 /// without losing text.
 fn wrap_log_lines(lines: &[String], max_cols: usize) -> Vec<String> {
     let limit = max_cols.max(16);
@@ -3200,7 +3254,7 @@ fn wrap_log_lines(lines: &[String], max_cols: usize) -> Vec<String> {
         let mut start = 0usize;
         let mut cols = 0usize;
         for (idx, c) in line.char_indices() {
-            let width = if c == '\t' { 4 } else { c.width().unwrap_or(0) };
+            let width = if c == '\t' { 8 } else { c.width().unwrap_or(0) };
             if cols + width > limit && idx > start {
                 out.push(line[start..idx].to_string());
                 start = idx;
@@ -3436,6 +3490,7 @@ mod tests {
             String::new(),
             "日本".repeat(10),
             "ab\tcd".to_string(),
+            "abcdefghij\tk".to_string(),
         ];
         let wrapped = wrap_log_lines(&lines, 16);
         assert_eq!(
@@ -3449,8 +3504,50 @@ mod tests {
                 "日本".repeat(4),
                 "日本".repeat(2),
                 "ab\tcd".to_string(),
+                "abcdefghij".to_string(),
+                "\tk".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn resizing_keeps_the_same_log_line_at_the_top() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(&dir, false);
+        let id = app.main_window.unwrap();
+        let _ = app.update(Message::WindowResized(id, Size::new(1920.0, 1000.0)));
+        let raw_lines: Vec<String> = (0..50)
+            .map(|i| format!("{i:03}{}", "x".repeat(120)))
+            .collect();
+        let columns = app.log_columns();
+        let wrapped_lines = wrap_log_lines(&raw_lines, columns);
+        let line_h = log_line_height(app.font_scale());
+        let top = wrapped_lines
+            .iter()
+            .position(|l| l.starts_with("020"))
+            .unwrap();
+        app.modal = Some(ModalState::LogViewer {
+            path: String::new(),
+            raw_lines,
+            wrapped_lines,
+            columns,
+            scroll_y: top as f32 * line_h,
+            viewport_h: 400.0,
+        });
+
+        let _ = app.update(Message::WindowResized(id, Size::new(560.0, 700.0)));
+        let Some(ModalState::LogViewer {
+            wrapped_lines,
+            columns: now,
+            scroll_y,
+            ..
+        }) = &app.modal
+        else {
+            panic!("the log stays open");
+        };
+        assert!(*now < columns);
+        let line_h = log_line_height(app.font_scale());
+        assert!(wrapped_lines[(*scroll_y / line_h) as usize].starts_with("020"));
     }
 
     #[test]

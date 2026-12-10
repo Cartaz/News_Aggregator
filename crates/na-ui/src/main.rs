@@ -73,7 +73,8 @@ fn main() -> ExitCode {
     let opengl_restart = std::env::var_os(OPENGL_RESTART).is_some();
     let vulkan_first = !opengl_restart && std::env::var_os("WGPU_BACKEND").is_none();
     let gpu_defaults: &[(&'static str, &str)] = if opengl_restart {
-        &[("WGPU_BACKEND", "gl")]
+        // OpenGL, or as a last resort a CPU Vulkan driver.
+        &[("WGPU_BACKEND", "gl,vulkan")]
     } else if vulkan_first {
         &[
             ("WGPU_BACKEND", "vulkan"),

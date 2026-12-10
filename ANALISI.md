@@ -12,6 +12,18 @@ Etichette: **[ESEGUITO]** riprodotto lanciando app, test o misure; **[CODICE]** 
 
 ---
 
+## Stato al 10 dicembre 2026
+
+Tutte le fasi 1-6 sono state eseguite nello stesso branch; i punti qui sotto descrivono il codice **prima** delle correzioni.
+
+- **A1**: la feature `wgpu` è in `rust-suite-common` (`a070dbe`, PR #4) e `[patch]` è stato tolto.
+- **A3**: Vulkan per default, senza il driver Vulkan su CPU (lavapipe). Se Vulkan non trova una GPU, l'app salva i dati e riparte con OpenGL (o, come ultima risorsa, con Vulkan su CPU). PSS a finestra aperta 30 MiB, in tray dopo la chiusura 25 MiB.
+- **M1**: ogni salvataggio scrive i valori più recenti, anche se parte in ritardo. Se il salvataggio fallisce, la scelta resta valida per la sessione e si riprova alla modifica successiva e alla chiusura.
+- **B7**: il log va di nuovo a capo quando la finestra cambia larghezza, contando i caratteri larghi e le tabulazioni, e tiene la stessa riga in cima.
+- Trovati dalla code review e corretti: variabili d'ambiente dell'app non più passate ai programmi aperti con `xdg-open`, ombre che comparivano 250 ms dopo l'apertura della finestra, elementi evidenziati o barre di scorrimento bloccate sotto un dialogo, "Copia" che svuotava gli appunti prima del caricamento del log.
+
+---
+
 ## Riassunto
 
 1. Il lavoro è valido e va tenuto: clippy e i 82 test passano, l'app wgpu parte, si chiude e va in tray correttamente. Il codice di snellimento è corretto (comportamento identico, verificato riga per riga).
