@@ -130,16 +130,13 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(iced::Error::GraphicsCreationFailed(err)) if vulkan_first => {
             eprintln!("Vulkan non disponibile ({err}): riavvio con OpenGL.");
-            // The window was being opened, so the new process must show it.
-            let err = std::env::current_exe().map_or_else(
-                |err| err,
-                |exe| {
-                    Command::new(exe)
-                        .args(args.iter().skip(1).filter(|a| *a != "--start-hidden"))
-                        .env("WGPU_BACKEND", "gl")
-                        .exec()
-                },
-            );
+            // The window was being opened, so the new process must show it. `/proc/self/exe`
+            // still works if the binary was replaced since the start.
+            let err = Command::new("/proc/self/exe")
+                .arg0(args.first().map_or("news-aggregator", String::as_str))
+                .args(args.iter().skip(1).filter(|a| *a != "--start-hidden"))
+                .env("WGPU_BACKEND", "gl")
+                .exec();
             eprintln!("Interfaccia non avviata: {err}");
             ExitCode::FAILURE
         }

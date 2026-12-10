@@ -10,7 +10,7 @@ use iced::widget::{
 };
 use iced::{
     Alignment, Background, Border, Color, Element, Event, Font, Length, Point, Rectangle, Shadow,
-    Size, Vector, font, mouse,
+    Size, Vector, font, mouse, window,
 };
 use na_core::constants::UIConstraints;
 use suite_ui::{
@@ -725,21 +725,6 @@ pub fn modal_host<'a, Message: 'a>(
     }
 }
 
-/// Centered modal panel outer bounds matching `modal_surface`.
-fn modal_panel_bounds(window: Rectangle) -> Rectangle {
-    let Size {
-        width: pw,
-        height: ph,
-    } = modal_panel_size(window.size());
-    Rectangle::new(
-        Point::new(
-            window.x + ((window.width - pw) * 0.5).floor(),
-            window.y + ((window.height - ph) * 0.5).floor(),
-        ),
-        Size::new(pw, ph),
-    )
-}
-
 impl<Message> Widget<Message, iced::Theme, iced::Renderer> for ModalHost<'_, Message> {
     fn tag(&self) -> tree::Tag {
         tree::Tag::stateless()
@@ -837,6 +822,23 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for ModalHost<'_, Mes
                 viewport,
             );
         }
+        // Under a dialog the shell only learns that the pointer is gone, so nothing behind
+        // the dialog stays hovered.
+        if self.has_modal
+            && matches!(event, Event::Window(window::Event::RedrawRequested(_)))
+            && let Some(shell_layout) = layout.children().next()
+        {
+            self.children[0].as_widget_mut().update(
+                &mut tree.children[0],
+                event,
+                shell_layout,
+                mouse::Cursor::Unavailable,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            );
+        }
     }
 
     fn mouse_interaction(
@@ -892,8 +894,12 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for ModalHost<'_, Mes
             );
         }
 
-        if self.has_modal {
-            let pb = modal_panel_bounds(*viewport);
+        // The dialog panel: `modal_surface` is a full-window container around it.
+        if let Some(pb) = modal_layout
+            .filter(|_| self.has_modal)
+            .and_then(|ml| ml.children().next())
+            .map(|panel| panel.bounds())
+        {
             let inset = ThemeTokens::PANEL_RADIUS + 2.0;
             let ix = (pb.x + inset).ceil();
             let iy = (pb.y + inset).ceil();
@@ -1015,8 +1021,7 @@ impl<'a, Message: 'a> From<ModalHost<'a, Message>> for Element<'a, Message> {
 
 #[cfg(test)]
 mod tests {
-    use super::{elide_right, fit_text, modal_panel_bounds};
-    use iced::{Rectangle, Size};
+    use super::{elide_right, fit_text};
 
     #[test]
     fn live_panel_keeps_the_inner_state_when_the_shadow_changes() {
@@ -1053,20 +1058,6 @@ mod tests {
                 "live_resizing = {live_resizing}"
             );
         }
-    }
-
-    #[test]
-    fn modal_panel_bounds_centers_and_clamps_dialog() {
-        let window = Rectangle::with_size(Size::new(1920.0, 1052.0));
-        let pb = modal_panel_bounds(window);
-        assert_eq!(pb.width, 620.0);
-        assert_eq!(pb.height, 650.0);
-        assert_eq!(pb.x, 650.0);
-        assert_eq!(pb.y, 201.0);
-
-        let small = modal_panel_bounds(Rectangle::with_size(Size::new(500.0, 420.0)));
-        assert_eq!(small.width, 420.0);
-        assert_eq!(small.height, 340.0);
     }
 
     #[test]

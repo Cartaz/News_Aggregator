@@ -417,6 +417,8 @@ pub fn open_external_url(raw_url: &str) -> Result<(), String> {
     let valid = validate_external_url(raw_url)?;
     let mut child = Command::new("xdg-open")
         .arg(&valid)
+        // The app picks its own GPU backend with this: opened programs choose theirs.
+        .env_remove("WGPU_BACKEND")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

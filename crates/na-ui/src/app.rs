@@ -206,10 +206,9 @@ pub struct NewsApp {
 
     sidebar_width: f32,
     sidebar_dragging: bool,
-    /// A save of the filter, sidebar width or window size is running.
-    prefs_saving: bool,
-    /// Those preferences changed again while the save was running.
-    prefs_dirty: bool,
+    /// Latest unread filter, sidebar width and window size to save. Each save reads them
+    /// while holding the settings write lock, so the last one to run writes the newest.
+    wanted_prefs: Arc<Mutex<Settings>>,
     sidebar_drag_anchor_x: Option<f32>,
     sidebar_drag_start_width: f32,
 
@@ -306,8 +305,7 @@ impl NewsApp {
             geometry_gen: 0,
             sidebar_width,
             sidebar_dragging: false,
-            prefs_saving: false,
-            prefs_dirty: false,
+            wanted_prefs: Arc::new(Mutex::new(Settings::default())),
             sidebar_drag_anchor_x: None,
             sidebar_drag_start_width: sidebar_width,
             scope_kind: ScopeKind::All,
@@ -766,6 +764,14 @@ impl NewsApp {
         )
     }
 
+    /// Characters that fit on one line of the log viewer.
+    fn log_columns(&self) -> usize {
+        let panel_w = modal_panel_size(self.window_size).width;
+        let inner_w = (panel_w - 56.0 - 36.0).max(180.0);
+        let char_w = scaled_px(10.0, self.font_scale()) * 0.62;
+        ((inner_w / char_w).floor() as usize).max(24)
+    }
+
     /// Window size to remember, within the supported range.
     fn window_geometry(&self) -> (i32, i32) {
         (
@@ -781,25 +787,16 @@ impl NewsApp {
     }
 
     /// Save the unread filter, sidebar width and window size from `self.settings` off the
-    /// UI thread. One save runs at a time and changes made meanwhile are saved right after
-    /// it, so the file always ends up with the latest values.
+    /// UI thread.
     fn save_prefs(&mut self) -> Task<Message> {
-        if self.prefs_saving {
-            self.prefs_dirty = true;
-            return Task::none();
-        }
-        self.prefs_saving = true;
-        let prefs = self.settings.clone();
+        *lock(&self.wanted_prefs) = self.settings.clone();
         let mgr = Arc::clone(&self.settings_mgr);
+        let wanted = Arc::clone(&self.wanted_prefs);
         Task::perform(
             async move {
-                tokio::task::spawn_blocking(move || {
-                    mgr.update(|s| copy_prefs(&prefs, s))
-                        .map(drop)
-                        .map_err(|e| e.to_string())
-                })
-                .await
-                .unwrap_or_else(|e| Err(e.to_string()))
+                tokio::task::spawn_blocking(move || write_wanted_prefs(&mgr, &wanted))
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()))
             },
             Message::PrefsSaved,
         )
@@ -809,11 +806,12 @@ impl NewsApp {
     /// the window closes or the app quits.
     fn save_prefs_now(&mut self) {
         (self.settings.window_width, self.settings.window_height) = self.window_geometry();
+        *lock(&self.wanted_prefs) = self.settings.clone();
         let saved = self.settings_mgr.snapshot();
         let mut wanted = saved.clone();
         copy_prefs(&self.settings, &mut wanted);
         if wanted != saved
-            && let Err(err) = self.settings_mgr.update(|s| copy_prefs(&self.settings, s))
+            && let Err(err) = write_wanted_prefs(&self.settings_mgr, &self.wanted_prefs)
         {
             error!("Preferenze non salvate: {err}");
         }
@@ -854,12 +852,27 @@ impl NewsApp {
                 Task::none()
             }
             Message::WindowResized(id, size) => {
-                if self.main_window == Some(id) && size.width >= 200.0 && size.height >= 200.0 {
+                // Showing the window reports its size again: not a resize.
+                if self.main_window == Some(id)
+                    && size != self.window_size
+                    && size.width >= 200.0
+                    && size.height >= 200.0
+                {
                     let old_pitch = self.row_pitch();
                     let row = *self
                         .resize_anchor_row
                         .get_or_insert(self.article_scroll_y / old_pitch);
                     self.window_size = size;
+                    let max_cols = self.log_columns();
+                    if let Some(ModalState::LogViewer {
+                        raw_lines,
+                        wrapped_lines,
+                        ..
+                    }) = &mut self.modal
+                        && !raw_lines.is_empty()
+                    {
+                        *wrapped_lines = wrap_log_lines(raw_lines, max_cols);
+                    }
                     self.geometry_gen += 1;
                     let gen_id = self.geometry_gen;
                     let settle_task = Task::perform(
@@ -1210,11 +1223,7 @@ impl NewsApp {
             }
             Message::OpenLog => {
                 let log_path = self.paths.log_file.clone();
-                let fs = self.font_scale();
-                let panel_w = modal_panel_size(self.window_size).width;
-                let inner_w = (panel_w - 56.0 - 36.0).max(180.0);
-                let char_w = scaled_px(10.0, fs) * 0.62;
-                let max_cols = ((inner_w / char_w).floor() as usize).max(24);
+                let max_cols = self.log_columns();
                 self.modal_busy = false;
                 self.modal = Some(ModalState::LogViewer {
                     path: log_path.display().to_string(),
@@ -1497,20 +1506,10 @@ impl NewsApp {
                     Err(err) => self.show_toast("Impostazioni non salvate", err, true),
                 }
             }
-            Message::PrefsSaved(res) => {
-                self.prefs_saving = false;
-                let next = if std::mem::take(&mut self.prefs_dirty) {
-                    self.save_prefs()
-                } else {
-                    Task::none()
-                };
-                match res {
-                    Ok(()) => next,
-                    Err(err) => {
-                        Task::batch([next, self.show_toast("Preferenze non salvate", err, true)])
-                    }
-                }
-            }
+            Message::PrefsSaved(res) => match res {
+                Ok(()) => Task::none(),
+                Err(err) => self.show_toast("Preferenze non salvate", err, true),
+            },
 
             Message::CopyLog => {
                 let text = match &self.modal {
@@ -3147,6 +3146,29 @@ impl NewsApp {
     }
 }
 
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Write the latest wanted preferences.
+fn write_wanted_prefs(mgr: &SettingsManager, wanted: &Mutex<Settings>) -> Result<(), String> {
+    mgr.update(|s| copy_prefs(&lock(wanted), s))
+        .map(drop)
+        .map_err(|e| e.to_string())
+}
+
+impl Drop for NewsApp {
+    /// iced stops without `begin_shutdown` when it cannot draw the window (and `main`
+    /// then starts again with OpenGL): save what `begin_shutdown` would have saved.
+    fn drop(&mut self) {
+        if !self.shutting_down {
+            info!("Interfaccia chiusa senza arresto ordinato: salvo i dati");
+            self.save_prefs_now();
+            self.feed_mgr.close();
+        }
+    }
+}
+
 /// Copy the preferences the main window changes directly into `to`.
 fn copy_prefs(from: &Settings, to: &mut Settings) {
     to.show_unread_only = from.show_unread_only;
@@ -3372,20 +3394,16 @@ mod tests {
     }
 
     #[test]
-    fn preference_saves_run_one_at_a_time_and_end_with_the_latest_values() {
+    fn preference_saves_always_end_with_the_latest_values() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = app_in(&dir, false);
         let first = app.unread_only;
 
-        // The second toggle waits for the first save, then is saved after it.
+        // A save started for the first toggle runs only after the second one.
         let _ = app.update(Message::ToggleUnreadOnly);
-        assert!(app.prefs_saving && !app.prefs_dirty);
         let _ = app.update(Message::ToggleUnreadOnly);
-        assert!(app.prefs_saving && app.prefs_dirty);
-        let _ = app.update(Message::PrefsSaved(Ok(())));
-        assert!(app.prefs_saving && !app.prefs_dirty);
-        let _ = app.update(Message::PrefsSaved(Ok(())));
-        assert!(!app.prefs_saving);
+        write_wanted_prefs(&app.settings_mgr, &app.wanted_prefs).unwrap();
+        assert_eq!(app.settings_mgr.snapshot().show_unread_only, first);
 
         // Saving the settings dialog meanwhile does not bring back an older filter.
         let _ = app.update(Message::ToggleUnreadOnly);
@@ -3393,11 +3411,22 @@ mod tests {
         let _ = app.update(Message::SettingsSaved(Ok(older)));
         assert_eq!(app.settings.show_unread_only, !first);
 
-        // Closing writes whatever is still unsaved.
+        // Closing writes what is still unsaved, and a save that runs late keeps it.
         app.save_prefs_now();
-        assert_eq!(app.settings_mgr.snapshot().show_unread_only, !first);
+        write_wanted_prefs(&app.settings_mgr, &app.wanted_prefs).unwrap();
         let on_disk = SettingsManager::new(app.paths.settings_file.clone());
         assert_eq!(on_disk.snapshot().show_unread_only, !first);
+    }
+
+    #[test]
+    fn showing_the_window_at_its_size_is_not_a_resize() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(&dir, false);
+        let id = app.main_window.unwrap();
+        let _ = app.update(Message::WindowResized(id, app.window_size));
+        assert!(!app.live_resizing());
+        let _ = app.update(Message::WindowResized(id, Size::new(900.0, 600.0)));
+        assert!(app.live_resizing());
     }
 
     #[test]
@@ -3430,7 +3459,7 @@ mod tests {
 
         let _ = app.update(Message::RefreshAll);
         let _ = app.update(Message::RefreshAllCompleted(report(2, 0)));
-        assert_eq!(app.toast.unwrap().message, "2 feed aggiornati");
+        assert_eq!(app.toast.as_ref().unwrap().message, "2 feed aggiornati");
     }
 
     #[test]
@@ -3442,7 +3471,7 @@ mod tests {
         let mut app = app_in(&dir, false);
         let window = app.main_window.unwrap();
         let _ = app.update(Message::WindowOpened(window));
-        assert!(app.toast.unwrap().is_error);
+        assert!(app.toast.as_ref().unwrap().is_error);
     }
 
     #[test]
