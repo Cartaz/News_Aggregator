@@ -48,6 +48,7 @@ use suite_ui::{ThemeTokens, neu_inset, neu_raised_soft, styles, window_root};
 use tokio::sync::mpsc as tokio_mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
+use unicode_width::UnicodeWidthChar;
 
 use crate::icons::{APP_ICON_SVG, AccentIconCache, build_window_icon};
 use crate::widgets::{
@@ -144,7 +145,8 @@ pub enum Message {
     OpenRemoveFeed,
     OpenSettings,
     OpenLog,
-    LogLoaded(String, Vec<String>, Vec<String>),
+    /// Log path, its lines, and those lines wrapped at the given number of columns.
+    LogLoaded(String, Vec<String>, Vec<String>, usize),
     LogScrolled(scrollable::Viewport),
     CloseModal,
 
@@ -203,6 +205,8 @@ pub struct NewsApp {
     window_ready: bool,
     window_size: Size,
     geometry_gen: u64,
+    /// The window size changed less than 250 ms ago.
+    window_resizing: bool,
 
     sidebar_width: f32,
     sidebar_dragging: bool,
@@ -303,6 +307,7 @@ impl NewsApp {
             window_ready: false,
             window_size,
             geometry_gen: 0,
+            window_resizing: false,
             sidebar_width,
             sidebar_dragging: false,
             wanted_prefs: Arc::new(Mutex::new(Settings::default())),
@@ -387,6 +392,7 @@ impl NewsApp {
         // The new window's list starts from the top.
         self.article_scroll_y = 0.0;
         self.resize_anchor_row = None;
+        self.window_resizing = false;
         open_task.map(Message::WindowOpened)
     }
 
@@ -422,7 +428,7 @@ impl NewsApp {
     /// (settled 250ms after the last resize event) so intermediate dimensions never thrash
     /// `SHADOW_CACHE` or upload throwaway GPU shadow textures.
     fn live_resizing(&self) -> bool {
-        self.sidebar_dragging || self.resize_anchor_row.is_some()
+        self.sidebar_dragging || self.window_resizing
     }
 
     fn effective_sidebar_width(&self) -> f32 {
@@ -863,6 +869,7 @@ impl NewsApp {
                         .resize_anchor_row
                         .get_or_insert(self.article_scroll_y / old_pitch);
                     self.window_size = size;
+                    self.window_resizing = true;
                     let max_cols = self.log_columns();
                     if let Some(ModalState::LogViewer {
                         raw_lines,
@@ -889,6 +896,7 @@ impl NewsApp {
             Message::GeometrySettled(gen_id) => {
                 if gen_id == self.geometry_gen {
                     self.resize_anchor_row = None;
+                    self.window_resizing = false;
                 }
                 if gen_id == self.geometry_gen && !self.shutting_down {
                     let geometry = self.window_geometry();
@@ -1238,10 +1246,15 @@ impl NewsApp {
                         let wrapped = wrap_log_lines(&tail.lines, max_cols);
                         (tail.path, tail.lines, wrapped)
                     },
-                    |(p, raw, wrapped)| Message::LogLoaded(p, raw, wrapped),
+                    move |(p, raw, wrapped)| Message::LogLoaded(p, raw, wrapped, max_cols),
                 )
             }
-            Message::LogLoaded(path, raw_lines, wrapped_lines) => {
+            Message::LogLoaded(path, raw_lines, mut wrapped_lines, max_cols) => {
+                // The window may have been resized while the log was read.
+                let now_cols = self.log_columns();
+                if now_cols != max_cols {
+                    wrapped_lines = wrap_log_lines(&raw_lines, now_cols);
+                }
                 if let Some(ModalState::LogViewer { viewport_h, .. }) = self.modal {
                     self.modal = Some(ModalState::LogViewer {
                         path,
@@ -3177,25 +3190,23 @@ fn copy_prefs(from: &Settings, to: &mut Settings) {
     to.window_height = from.window_height;
 }
 
-/// Wrap raw log lines to at most `max_cols` characters per visual row so the
-/// log viewer can virtualize fixed-height monospace lines without losing text.
+/// Wrap raw log lines to at most `max_cols` monospace columns per visual row, counting wide
+/// characters (CJK, emoji) as two, so the log viewer can virtualize fixed-height rows
+/// without losing text.
 fn wrap_log_lines(lines: &[String], max_cols: usize) -> Vec<String> {
     let limit = max_cols.max(16);
     let mut out = Vec::with_capacity(lines.len());
     for line in lines {
-        if line.is_empty() {
-            out.push(String::new());
-            continue;
-        }
         let mut start = 0usize;
-        let mut count = 0usize;
-        for (idx, _) in line.char_indices() {
-            if count == limit {
+        let mut cols = 0usize;
+        for (idx, c) in line.char_indices() {
+            let width = if c == '\t' { 4 } else { c.width().unwrap_or(0) };
+            if cols + width > limit && idx > start {
                 out.push(line[start..idx].to_string());
                 start = idx;
-                count = 0;
+                cols = 0;
             }
-            count += 1;
+            cols += width;
         }
         out.push(line[start..].to_string());
     }
@@ -3416,6 +3427,30 @@ mod tests {
         write_wanted_prefs(&app.settings_mgr, &app.wanted_prefs).unwrap();
         let on_disk = SettingsManager::new(app.paths.settings_file.clone());
         assert_eq!(on_disk.snapshot().show_unread_only, !first);
+    }
+
+    #[test]
+    fn log_lines_wrap_by_their_width_on_screen() {
+        let lines = vec![
+            "a".repeat(40),
+            String::new(),
+            "日本".repeat(10),
+            "ab\tcd".to_string(),
+        ];
+        let wrapped = wrap_log_lines(&lines, 16);
+        assert_eq!(
+            wrapped,
+            vec![
+                "a".repeat(16),
+                "a".repeat(16),
+                "a".repeat(8),
+                String::new(),
+                "日本".repeat(4),
+                "日本".repeat(4),
+                "日本".repeat(2),
+                "ab\tcd".to_string(),
+            ]
+        );
     }
 
     #[test]

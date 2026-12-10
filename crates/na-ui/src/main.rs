@@ -62,23 +62,40 @@ fn run_core_benchmark() {
     );
 }
 
+/// Set when the app starts itself again with OpenGL.
+const OPENGL_RESTART: &str = "NEWS_AGGREGATOR_OPENGL";
+
 fn main() -> ExitCode {
     // Unless told otherwise, wgpu starts OpenGL next to Vulkan, and OpenGL keeps Mesa's LLVM
     // and gallium loaded (about 18 MiB) for as long as the app runs, even in the tray.
-    let vulkan_first = std::env::var_os("WGPU_BACKEND").is_none();
-    // Bound worker thread pools BEFORE iced and tokio initialize.
+    // Without a GPU Vulkan driver the app starts again with OpenGL: Mesa's CPU Vulkan driver
+    // (lavapipe) must not win over a GPU that only OpenGL can use.
+    let opengl_restart = std::env::var_os(OPENGL_RESTART).is_some();
+    let vulkan_first = !opengl_restart && std::env::var_os("WGPU_BACKEND").is_none();
+    let gpu_defaults: &[(&'static str, &str)] = if opengl_restart {
+        &[("WGPU_BACKEND", "gl")]
+    } else if vulkan_first {
+        &[
+            ("WGPU_BACKEND", "vulkan"),
+            ("VK_LOADER_DRIVERS_DISABLE", "*lvp_icd*"),
+        ]
+    } else {
+        &[]
+    };
+    // Bound worker thread pools too. Programs the app opens do not inherit these defaults.
+    let defaults = [("TOKIO_WORKER_THREADS", "2"), ("MALLOC_ARENA_MAX", "2")];
+    let mut own_env = Vec::new();
     // SAFETY: invoked at the very beginning of `main()` before spawning any threads.
     unsafe {
-        if vulkan_first {
-            std::env::set_var("WGPU_BACKEND", "vulkan");
-        }
-        if std::env::var_os("TOKIO_WORKER_THREADS").is_none() {
-            std::env::set_var("TOKIO_WORKER_THREADS", "2");
-        }
-        if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
-            std::env::set_var("MALLOC_ARENA_MAX", "2");
+        std::env::remove_var(OPENGL_RESTART);
+        for &(name, value) in gpu_defaults.iter().chain(&defaults) {
+            if std::env::var_os(name).is_none() {
+                std::env::set_var(name, value);
+                own_env.push(name);
+            }
         }
     }
+    na_infra::desktop::set_app_only_env(own_env.clone());
 
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--bench-core") {
@@ -132,11 +149,15 @@ fn main() -> ExitCode {
             eprintln!("Vulkan non disponibile ({err}): riavvio con OpenGL.");
             // The window was being opened, so the new process must show it. `/proc/self/exe`
             // still works if the binary was replaced since the start.
-            let err = Command::new("/proc/self/exe")
+            let mut restart = Command::new("/proc/self/exe");
+            restart
                 .arg0(args.first().map_or("news-aggregator", String::as_str))
                 .args(args.iter().skip(1).filter(|a| *a != "--start-hidden"))
-                .env("WGPU_BACKEND", "gl")
-                .exec();
+                .env(OPENGL_RESTART, "1");
+            for name in own_env {
+                restart.env_remove(name);
+            }
+            let err = restart.exec();
             eprintln!("Interfaccia non avviata: {err}");
             ExitCode::FAILURE
         }

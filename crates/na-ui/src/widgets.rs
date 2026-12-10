@@ -822,10 +822,14 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for ModalHost<'_, Mes
                 viewport,
             );
         }
-        // Under a dialog the shell only learns that the pointer is gone, so nothing behind
-        // the dialog stays hovered.
+        // Under a dialog the shell only learns that the pointer is gone and that buttons
+        // were released, so nothing behind the dialog stays hovered or grabbed.
         if self.has_modal
-            && matches!(event, Event::Window(window::Event::RedrawRequested(_)))
+            && matches!(
+                event,
+                Event::Window(window::Event::RedrawRequested(_))
+                    | Event::Mouse(mouse::Event::ButtonReleased(_) | mouse::Event::CursorLeft)
+            )
             && let Some(shell_layout) = layout.children().next()
         {
             self.children[0].as_widget_mut().update(

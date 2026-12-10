@@ -412,13 +412,27 @@ pub async fn notify_new_items(notifier: &DesktopNotifier, count: usize, source_t
     }
 }
 
+/// Environment variables the app set for itself, which programs it opens must not inherit.
+static APP_ONLY_ENV: OnceLock<Vec<&'static str>> = OnceLock::new();
+
+/// Remember the environment variables the app set for itself (GPU backend, thread pools).
+pub fn set_app_only_env(names: Vec<&'static str>) {
+    let _ = APP_ONLY_ENV.set(names);
+}
+
+fn browser_launcher(url: &str) -> Command {
+    let mut launcher = Command::new("xdg-open");
+    launcher.arg(url);
+    for name in APP_ONLY_ENV.get().into_iter().flatten() {
+        launcher.env_remove(name);
+    }
+    launcher
+}
+
 /// Validate that `raw_url` is `http://` or `https://` and open it in the system browser.
 pub fn open_external_url(raw_url: &str) -> Result<(), String> {
     let valid = validate_external_url(raw_url)?;
-    let mut child = Command::new("xdg-open")
-        .arg(&valid)
-        // The app picks its own GPU backend with this: opened programs choose theirs.
-        .env_remove("WGPU_BACKEND")
+    let mut child = browser_launcher(&valid)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -427,4 +441,23 @@ pub fn open_external_url(raw_url: &str) -> Result<(), String> {
     // Reap the launcher so it does not stay behind as a zombie.
     std::thread::spawn(move || child.wait());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opened_programs_do_not_inherit_the_app_only_environment() {
+        set_app_only_env(vec!["WGPU_BACKEND", "MALLOC_ARENA_MAX"]);
+        let launcher = browser_launcher("https://example.com/");
+        let removed: Vec<_> = launcher
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(name, _)| name.to_owned())
+            .collect();
+        assert_eq!(removed.len(), 2);
+        assert!(removed.iter().any(|n| n == "WGPU_BACKEND"));
+        assert!(removed.iter().any(|n| n == "MALLOC_ARENA_MAX"));
+    }
 }
