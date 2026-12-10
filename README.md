@@ -95,7 +95,7 @@ cargo build --release --locked
 
 ## Disegno su GPU (1920×1052, Intel Arc)
 
-| Metrica | v2.1.1 (`tiny-skia`, CPU) | `wgpu` (Vulkan) |
+| Metrica | v2.1.1 (`tiny-skia`, CPU) | v2.2.0 (`wgpu`, Vulkan) |
 |---|---:|---:|
 | Interazioni rapide sotto 8,334 ms (p99) | 8/20 (peggiore `16.1 ms`) | **20/20** |
 | RAM finestra aperta (`Pss`) | `38.0 MiB` | **`30.0 MiB`** |
