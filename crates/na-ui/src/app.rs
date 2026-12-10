@@ -2776,6 +2776,43 @@ impl NewsApp {
         )
     }
 
+    /// Modal footer: `leading` element, "Annulla", then the accent submit button
+    /// (`labels` = idle/busy text). Both buttons are disabled while the modal is busy.
+    fn modal_actions<'a>(
+        &self,
+        leading: impl Into<Element<'a, Message>>,
+        labels: (&'static str, &'static str),
+        submit_width: f32,
+        on_submit: Message,
+        fs: f32,
+    ) -> widget::Row<'a, Message> {
+        let (idle, busy) = labels;
+        row![
+            leading.into(),
+            neu_btn(
+                "Annulla",
+                Length::Fixed(fit_text(110.0, fs)),
+                42.0,
+                14.0,
+                scaled_px(13.0, fs),
+                false,
+                !self.modal_busy,
+                Some(Message::CloseModal),
+            ),
+            neu_btn(
+                if self.modal_busy { busy } else { idle },
+                Length::Fixed(fit_text(submit_width, fs)),
+                42.0,
+                14.0,
+                scaled_px(13.0, fs),
+                true,
+                !self.modal_busy,
+                Some(on_submit),
+            ),
+        ]
+        .spacing(10)
+    }
+
     fn view_modal<'a>(&'a self, modal: &'a ModalState, fs: f32) -> Element<'a, Message> {
         let (eyebrow, title, body): (&str, &str, Element<'a, Message>) = match modal {
             ModalState::AddFeed { url, title } => (
@@ -2808,34 +2845,13 @@ impl NewsApp {
                         .size(scaled_px(11.0, fs))
                         .color(TEXT_MUTED),
                     Space::new().height(Length::Fill),
-                    row![
+                    self.modal_actions(
                         Space::new().width(Length::Fill),
-                        neu_btn(
-                            "Annulla",
-                            Length::Fixed(fit_text(110.0, fs)),
-                            42.0,
-                            14.0,
-                            scaled_px(13.0, fs),
-                            false,
-                            !self.modal_busy,
-                            Some(Message::CloseModal),
-                        ),
-                        neu_btn(
-                            if self.modal_busy {
-                                "Aggiungo…"
-                            } else {
-                                "Aggiungi feed"
-                            },
-                            Length::Fixed(fit_text(140.0, fs)),
-                            42.0,
-                            14.0,
-                            scaled_px(13.0, fs),
-                            true,
-                            !self.modal_busy,
-                            Some(Message::SubmitAddFeed),
-                        ),
-                    ]
-                    .spacing(10),
+                        ("Aggiungi feed", "Aggiungo…"),
+                        140.0,
+                        Message::SubmitAddFeed,
+                        fs,
+                    ),
                 ]
                 .spacing(12)
                 .width(Length::Fill)
@@ -2886,30 +2902,13 @@ impl NewsApp {
                         .size(scaled_px(10.0, fs))
                         .color(TEXT_MUTED),
                     Space::new().height(Length::Fill),
-                    row![
+                    self.modal_actions(
                         Space::new().width(Length::Fill),
-                        neu_btn(
-                            "Annulla",
-                            Length::Fixed(fit_text(110.0, fs)),
-                            42.0,
-                            14.0,
-                            scaled_px(13.0, fs),
-                            false,
-                            !self.modal_busy,
-                            Some(Message::CloseModal),
-                        ),
-                        neu_btn(
-                            if self.modal_busy { "Salvo…" } else { "Salva" },
-                            Length::Fixed(fit_text(110.0, fs)),
-                            42.0,
-                            14.0,
-                            scaled_px(13.0, fs),
-                            true,
-                            !self.modal_busy,
-                            Some(Message::SubmitEditFeed),
-                        ),
-                    ]
-                    .spacing(10),
+                        ("Salva", "Salvo…"),
+                        110.0,
+                        Message::SubmitEditFeed,
+                        fs,
+                    ),
                 ]
                 .spacing(12)
                 .width(Length::Fill)
@@ -2926,34 +2925,13 @@ impl NewsApp {
                     .size(scaled_px(13.0, fs))
                     .color(ThemeTokens::MUTED),
                     Space::new().height(Length::Fill),
-                    row![
+                    self.modal_actions(
                         Space::new().width(Length::Fill),
-                        neu_btn(
-                            "Annulla",
-                            Length::Fixed(fit_text(110.0, fs)),
-                            42.0,
-                            14.0,
-                            scaled_px(13.0, fs),
-                            false,
-                            !self.modal_busy,
-                            Some(Message::CloseModal),
-                        ),
-                        neu_btn(
-                            if self.modal_busy {
-                                "Rimuovo…"
-                            } else {
-                                "Rimuovi"
-                            },
-                            Length::Fixed(fit_text(110.0, fs)),
-                            42.0,
-                            14.0,
-                            scaled_px(13.0, fs),
-                            true,
-                            !self.modal_busy,
-                            Some(Message::SubmitRemoveFeed),
-                        ),
-                    ]
-                    .spacing(10),
+                        ("Rimuovi", "Rimuovo…"),
+                        110.0,
+                        Message::SubmitRemoveFeed,
+                        fs,
+                    ),
                 ]
                 .spacing(20)
                 .width(Length::Fill)
@@ -3077,33 +3055,16 @@ impl NewsApp {
                         .spacing(10)
                         .align_y(Alignment::Center),
                         Space::new().height(Length::Fill),
-                        row![
+                        self.modal_actions(
                             text(format!("Versione {}", AppMeta::VERSION))
                                 .size(scaled_px(11.0, fs))
                                 .color(TEXT_MUTED)
                                 .width(Length::Fill),
-                            neu_btn(
-                                "Annulla",
-                                Length::Fixed(fit_text(110.0, fs)),
-                                42.0,
-                                14.0,
-                                scaled_px(13.0, fs),
-                                false,
-                                !self.modal_busy,
-                                Some(Message::CloseModal),
-                            ),
-                            neu_btn(
-                                if self.modal_busy { "Salvo…" } else { "Salva" },
-                                Length::Fixed(fit_text(110.0, fs)),
-                                42.0,
-                                14.0,
-                                scaled_px(13.0, fs),
-                                true,
-                                !self.modal_busy,
-                                Some(Message::SubmitSettings),
-                            ),
-                        ]
-                        .spacing(10)
+                            ("Salva", "Salvo…"),
+                            110.0,
+                            Message::SubmitSettings,
+                            fs,
+                        )
                         .align_y(Alignment::Center),
                     ]
                     .spacing(12)

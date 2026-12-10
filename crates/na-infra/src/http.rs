@@ -474,12 +474,8 @@ impl HttpClient for ReqwestHttpClient {
                 ));
             }
             let final_url = response.url().to_string();
-            let content_type = response
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_string();
+            let content_type =
+                header_str(response.headers(), reqwest::header::CONTENT_TYPE).unwrap_or_default();
             let content = read_limited_stream(response, url, max_bytes, &cancel).await?;
             Ok(HttpFetchResult {
                 content,
@@ -534,12 +530,8 @@ impl ReqwestHttpClient {
         let final_url = response.url().to_string();
         let header_etag = header_str(response.headers(), ETAG);
         let header_lm = header_str(response.headers(), LAST_MODIFIED);
-        let content_type = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string();
+        let content_type =
+            header_str(response.headers(), reqwest::header::CONTENT_TYPE).unwrap_or_default();
 
         if status == 304 {
             return Ok(HttpFetchResult {

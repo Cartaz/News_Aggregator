@@ -129,9 +129,8 @@ pub fn canonicalize_url(raw_url: &str) -> String {
         None => (None, netloc_raw),
     };
 
-    let (hostname, port_opt) = match parse_hostport(hostport) {
-        Some(hp) => hp,
-        None => return value.to_string(),
+    let Some((hostname, port_opt)) = parse_hostport(hostport) else {
+        return value.to_string();
     };
 
     if hostname.is_empty() {

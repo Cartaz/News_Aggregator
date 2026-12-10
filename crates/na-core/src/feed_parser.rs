@@ -218,9 +218,8 @@ fn rewrite_xml_prolog_to_utf8(xml: &str) -> String {
         return xml.to_string();
     };
     let after_kw = &prolog[enc_idx + "encoding".len()..];
-    let eq_offset = match after_kw.find('=') {
-        Some(o) => o,
-        None => return xml.to_string(),
+    let Some(eq_offset) = after_kw.find('=') else {
+        return xml.to_string();
     };
     let after_eq = &after_kw[eq_offset + 1..];
     let ws_len = after_eq.len() - after_eq.trim_start().len();
