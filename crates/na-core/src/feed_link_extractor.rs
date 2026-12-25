@@ -146,14 +146,19 @@ fn largest_declared_size(value: &str) -> i32 {
     largest
 }
 
-/// Return the trusted HTTP(S) origin (`scheme://netloc`) for a source.
-pub fn origin_for_source(source: &FeedSource) -> Option<String> {
-    for candidate in [&source.url, &source.resolved_feed_url] {
+/// Return the trusted HTTP(S) origin (`scheme://netloc`) for a source URL pair.
+pub fn origin_for_urls(url: &str, resolved_feed_url: &str) -> Option<String> {
+    for candidate in [url, resolved_feed_url] {
         if let Some(origin) = origin_from_url(candidate) {
             return Some(origin);
         }
     }
     None
+}
+
+/// Return the trusted HTTP(S) origin (`scheme://netloc`) for a source.
+pub fn origin_for_source(source: &FeedSource) -> Option<String> {
+    origin_for_urls(&source.url, &source.resolved_feed_url)
 }
 
 /// Extract `scheme://host[:port]` (default ports omitted).

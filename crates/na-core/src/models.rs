@@ -51,6 +51,58 @@ impl FeedItem {
     }
 }
 
+/// Outcome of attempting to mark an existing item as read at a given timestamp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkReadOutcome {
+    /// The item was already marked read; no state changed.
+    AlreadyRead,
+    /// The item transitioned from unread to read within the 48-hour visibility window.
+    MarkedVisibleUnread,
+    /// The item transitioned from unread to read, but was already older than the 48-hour cutoff.
+    MarkedExpired,
+}
+
+/// Lightweight metadata-only summary of a `FeedSource` (zero `FeedItem`s).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeedSourceSummary {
+    pub id: String,
+    pub url: String,
+    pub resolved_feed_url: String,
+    pub title: String,
+    pub category: String,
+    pub enabled: bool,
+    pub last_updated: Option<Timestamp>,
+    pub last_error: String,
+    pub http_etag: String,
+    pub http_last_modified: String,
+    pub unread_count: usize,
+    pub item_count: usize,
+}
+
+impl FeedSourceSummary {
+    /// Display title shown in UI navigation and article rows (falls back to `url`).
+    pub fn display_title(&self) -> &str {
+        if self.title.is_empty() {
+            &self.url
+        } else {
+            &self.title
+        }
+    }
+}
+
+/// Single-pass metadata snapshot of the whole feed catalog (zero `FeedItem` clones).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogSummary {
+    pub sources: Vec<FeedSourceSummary>,
+    pub categories: Vec<String>,
+    pub total_unread: usize,
+}
+
+/// Returns `true` when `items` is already ordered newest-first (`published` descending).
+pub fn is_items_sorted_desc(items: &[FeedItem]) -> bool {
+    items.windows(2).all(|w| w[0].published >= w[1].published)
+}
+
 /// User-configured RSS/Atom feed source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FeedSource {
@@ -97,9 +149,49 @@ impl FeedSource {
             .count()
     }
 
-    /// Replace items while preserving read state, migrating legacy IDs, and
-    /// never letting undated articles jump forward in time (`min(new, old)`).
+    /// Build a lightweight metadata-only summary of this source (zero `FeedItem` clones).
+    pub fn summary(&self, now: Timestamp) -> FeedSourceSummary {
+        FeedSourceSummary {
+            id: self.id(),
+            url: self.url.clone(),
+            resolved_feed_url: self.resolved_feed_url.clone(),
+            title: self.title.clone(),
+            category: self.category.clone(),
+            enabled: self.enabled,
+            last_updated: self.last_updated,
+            last_error: self.last_error.clone(),
+            http_etag: self.http_etag.clone(),
+            http_last_modified: self.http_last_modified.clone(),
+            unread_count: self.unread_count(now),
+            item_count: self.items.len(),
+        }
+    }
+
+    /// Replace items while preserving read state, migrating legacy IDs, maintaining
+    /// newest-first (`published` descending) ordering, and never letting undated
+    /// articles jump forward in time (`min(new, old)`).
     pub fn replace_items<I>(&mut self, new_items: I, now: Timestamp) -> Vec<FeedItem>
+    where
+        I: IntoIterator<Item = FeedItem>,
+    {
+        self.replace_items_inner(new_items, now, true).1
+    }
+
+    /// Like [`replace_items`](Self::replace_items), but returns only the count of
+    /// brand-new articles without cloning them into a separate `Vec`.
+    pub fn replace_items_counting<I>(&mut self, new_items: I, now: Timestamp) -> usize
+    where
+        I: IntoIterator<Item = FeedItem>,
+    {
+        self.replace_items_inner(new_items, now, false).0
+    }
+
+    fn replace_items_inner<I>(
+        &mut self,
+        new_items: I,
+        now: Timestamp,
+        collect_brand_new: bool,
+    ) -> (usize, Vec<FeedItem>)
     where
         I: IntoIterator<Item = FeedItem>,
     {
@@ -148,9 +240,10 @@ impl FeedSource {
             }
         }
 
-        let mut new_list: Vec<FeedItem> = Vec::new();
+        let mut new_list: Vec<FeedItem> = Vec::with_capacity(new_items.len());
         let mut brand_new: Vec<FeedItem> = Vec::new();
-        let mut seen_ids: HashSet<String> = HashSet::new();
+        let mut brand_new_count = 0usize;
+        let mut seen_ids: HashSet<String> = HashSet::with_capacity(new_items.len());
 
         for item in new_items {
             if !seen_ids.insert(item.id.clone()) {
@@ -201,15 +294,23 @@ impl FeedSource {
                 updated.published = updated.published.min(old_item.published);
                 new_list.push(updated);
             } else {
-                brand_new.push(item.clone());
+                brand_new_count += 1;
+                if collect_brand_new {
+                    brand_new.push(item.clone());
+                }
                 new_list.push(item);
             }
+        }
+
+        // Preserve newest-first invariant even when undated items clamp to an older timestamp.
+        if !is_items_sorted_desc(&new_list) {
+            new_list.sort_by_key(|item| std::cmp::Reverse(item.published));
         }
 
         self.items = new_list;
         self.last_updated = Some(now);
         self.last_error.clear();
-        brand_new
+        (brand_new_count, brand_new)
     }
 
     pub fn mark_read(&mut self, item_id: &str) -> bool {
@@ -218,6 +319,21 @@ impl FeedSource {
             true
         } else {
             false
+        }
+    }
+
+    /// Mark `item_id` read and report whether it actually transitioned from unread to read
+    /// inside or outside the 48-hour visibility window at `now`. Returns `None` if not found.
+    pub fn mark_read_at(&mut self, item_id: &str, now: Timestamp) -> Option<MarkReadOutcome> {
+        let item = self.items.iter_mut().find(|it| it.id == item_id)?;
+        if item.read {
+            return Some(MarkReadOutcome::AlreadyRead);
+        }
+        item.read = true;
+        if item.published >= age_cutoff(now) {
+            Some(MarkReadOutcome::MarkedVisibleUnread)
+        } else {
+            Some(MarkReadOutcome::MarkedExpired)
         }
     }
 }

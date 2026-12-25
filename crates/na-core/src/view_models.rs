@@ -33,28 +33,236 @@ pub struct ArticleRowData {
     pub source_title: String,
 }
 
+/// Populate `out` with indices of articles matching case-insensitive `search_query`
+/// and `unread_only`, reusing `out`'s existing allocation.
+///
+/// Uses a zero-allocation ASCII-fast path with exact Unicode fallback (`U+0130`,
+/// `U+212A`, and non-ASCII queries) so results match `str::to_lowercase().contains(...)`
+/// identically for all Unicode inputs.
+pub fn filter_article_indices_into(
+    all_rows: &[ArticleRowData],
+    search_query: &str,
+    unread_only: bool,
+    out: &mut Vec<usize>,
+) {
+    out.clear();
+    let trimmed = search_query.trim();
+    if trimmed.is_empty() {
+        if !unread_only {
+            out.extend(0..all_rows.len());
+        } else {
+            out.extend(
+                all_rows
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, row)| (!row.item.read).then_some(idx)),
+            );
+        }
+        return;
+    }
+
+    if trimmed.is_ascii() {
+        let mut stack_buf = [0u8; 64];
+        let mut heap_buf: Vec<u8> = Vec::new();
+        let needle_bytes: &[u8] = if trimmed.len() <= stack_buf.len() {
+            for (dst, &b) in stack_buf.iter_mut().zip(trimmed.as_bytes()) {
+                *dst = b.to_ascii_lowercase();
+            }
+            &stack_buf[..trimmed.len()]
+        } else {
+            heap_buf.extend(trimmed.bytes().map(|b| b.to_ascii_lowercase()));
+            &heap_buf
+        };
+        let needle_str = std::str::from_utf8(needle_bytes).expect("ASCII is valid UTF-8");
+        filter_with_ascii_needle(all_rows, needle_bytes, needle_str, unread_only, out);
+        return;
+    }
+
+    let query_lower = trimmed.to_lowercase();
+    if query_lower.is_ascii() {
+        filter_with_ascii_needle(
+            all_rows,
+            query_lower.as_bytes(),
+            &query_lower,
+            unread_only,
+            out,
+        );
+        return;
+    }
+
+    // `query_lower` is guaranteed to contain at least one non-ASCII char, so any
+    // all-ASCII field cannot match and is skipped without allocating or copying.
+    let mut scratch = String::new();
+    for (idx, row) in all_rows.iter().enumerate() {
+        if unread_only && row.item.read {
+            continue;
+        }
+        if contains_unicode_icase(&row.item.title, &query_lower, &mut scratch)
+            || contains_unicode_icase(&row.source_title, &query_lower, &mut scratch)
+            || contains_unicode_icase(&row.item.summary, &query_lower, &mut scratch)
+            || contains_unicode_icase(&row.item.author, &query_lower, &mut scratch)
+        {
+            out.push(idx);
+        }
+    }
+}
+
+/// Return indices of articles matching case-insensitive `search_query` and `unread_only`.
+pub fn filter_article_indices(
+    all_rows: &[ArticleRowData],
+    search_query: &str,
+    unread_only: bool,
+) -> Vec<usize> {
+    let mut out = Vec::new();
+    filter_article_indices_into(all_rows, search_query, unread_only, &mut out);
+    out
+}
+
 /// Filter articles by case-insensitive search query and `unread_only` flag.
 pub fn filter_articles(
     all_rows: &[ArticleRowData],
     search_query: &str,
     unread_only: bool,
 ) -> Vec<ArticleRowData> {
-    let query = search_query.trim().to_lowercase();
-    if query.is_empty() && !unread_only {
-        return all_rows.to_vec();
-    }
-    all_rows
-        .iter()
-        .filter(|row| {
-            (!unread_only || !row.item.read)
-                && (query.is_empty()
-                    || row.item.title.to_lowercase().contains(&query)
-                    || row.source_title.to_lowercase().contains(&query)
-                    || row.item.summary.to_lowercase().contains(&query)
-                    || row.item.author.to_lowercase().contains(&query))
-        })
-        .cloned()
+    filter_article_indices(all_rows, search_query, unread_only)
+        .into_iter()
+        .map(|idx| all_rows[idx].clone())
         .collect()
+}
+
+fn filter_with_ascii_needle(
+    all_rows: &[ArticleRowData],
+    needle_lower: &[u8],
+    needle_str: &str,
+    unread_only: bool,
+    out: &mut Vec<usize>,
+) {
+    // Only U+0130 ('İ' -> "i\u{0307}") and U+212A ('K' -> "k") lowercase to ASCII.
+    let may_fold_from_unicode = needle_lower.iter().any(|&b| b == b'i' || b == b'k');
+    let mut scratch = String::new();
+    for (idx, row) in all_rows.iter().enumerate() {
+        if unread_only && row.item.read {
+            continue;
+        }
+        if contains_ascii_icase_exact(
+            &row.item.title,
+            needle_lower,
+            needle_str,
+            may_fold_from_unicode,
+            &mut scratch,
+        ) || contains_ascii_icase_exact(
+            &row.source_title,
+            needle_lower,
+            needle_str,
+            may_fold_from_unicode,
+            &mut scratch,
+        ) || contains_ascii_icase_exact(
+            &row.item.summary,
+            needle_lower,
+            needle_str,
+            may_fold_from_unicode,
+            &mut scratch,
+        ) || contains_ascii_icase_exact(
+            &row.item.author,
+            needle_lower,
+            needle_str,
+            may_fold_from_unicode,
+            &mut scratch,
+        ) {
+            out.push(idx);
+        }
+    }
+}
+
+#[inline]
+fn contains_ascii_icase_exact(
+    haystack: &str,
+    needle_lower: &[u8],
+    needle_str: &str,
+    may_fold_from_unicode: bool,
+    scratch: &mut String,
+) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.len();
+    if n == 0 {
+        return true;
+    }
+    if n > h.len() {
+        return false;
+    }
+    let first_lo = needle_lower[0];
+    let first_hi = first_lo.to_ascii_uppercase();
+    let limit = h.len() - n;
+    let mut i = 0usize;
+    if first_lo == first_hi {
+        while i <= limit {
+            if h[i] == first_lo && h[i + 1..i + n].eq_ignore_ascii_case(&needle_lower[1..]) {
+                return true;
+            }
+            i += 1;
+        }
+    } else {
+        while i <= limit {
+            let b = h[i];
+            if (b == first_lo || b == first_hi)
+                && h[i + 1..i + n].eq_ignore_ascii_case(&needle_lower[1..])
+            {
+                return true;
+            }
+            i += 1;
+        }
+    }
+    if may_fold_from_unicode && has_unicode_to_ascii_lower(h) {
+        return contains_unicode_icase_any(haystack, needle_str, scratch);
+    }
+    false
+}
+
+#[inline]
+fn has_unicode_to_ascii_lower(bytes: &[u8]) -> bool {
+    if bytes.is_ascii() {
+        return false;
+    }
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if b == 0xC4 && i + 1 < len && bytes[i + 1] == 0xB0 {
+            return true;
+        }
+        if b == 0xE2 && i + 2 < len && bytes[i + 1] == 0x84 && bytes[i + 2] == 0xAA {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[inline]
+fn contains_unicode_icase(
+    haystack: &str,
+    needle_lower_non_ascii: &str,
+    scratch: &mut String,
+) -> bool {
+    if haystack.is_ascii() {
+        return false;
+    }
+    contains_unicode_icase_any(haystack, needle_lower_non_ascii, scratch)
+}
+
+fn contains_unicode_icase_any(haystack: &str, needle_lower: &str, scratch: &mut String) -> bool {
+    scratch.clear();
+    scratch.reserve(haystack.len());
+    for ch in haystack.chars() {
+        if ch.is_ascii() {
+            scratch.push(ch.to_ascii_lowercase());
+        } else {
+            for lc in ch.to_lowercase() {
+                scratch.push(lc);
+            }
+        }
+    }
+    scratch.contains(needle_lower)
 }
 
 /// Format relative age in Italian (`adesso`, `N min`, `N h`, `N g`).

@@ -47,10 +47,14 @@ impl SiteIconService {
         })
     }
 
+    pub fn cached_icon_for_origin(&self, origin: &str) -> Option<PathBuf> {
+        let key = icon_cache_key(origin);
+        self.cached_path(&key)
+    }
+
     pub fn cached_icon_for(&self, source: &FeedSource) -> Option<PathBuf> {
         let origin = origin_for_source(source)?;
-        let key = icon_cache_key(&origin);
-        self.cached_path(&key)
+        self.cached_icon_for_origin(&origin)
     }
 
     fn cached_path(&self, key: &str) -> Option<PathBuf> {
@@ -107,22 +111,32 @@ impl SiteIconService {
             .is_ok_and(|age| age < Duration::from_secs(FeedDefaults::ICON_MISS_TTL_SECONDS))
     }
 
+    pub fn is_recently_missed_origin(&self, origin: &str) -> bool {
+        let key = icon_cache_key(origin);
+        self.miss_is_fresh(&key)
+    }
+
     pub fn is_recently_missed(&self, source: &FeedSource) -> bool {
         let Some(origin) = origin_for_source(source) else {
             return true;
         };
-        let key = icon_cache_key(&origin);
-        self.miss_is_fresh(&key)
+        self.is_recently_missed_origin(&origin)
     }
 
     /// Resolve and cache the favicon for `source` if not already cached or recently missed.
     /// Returns `Some(path)` on cache hit or successful download, `None` otherwise.
     pub async fn resolve_for_source(self: &Arc<Self>, source: &FeedSource) -> Option<PathBuf> {
+        let origin = origin_for_source(source)?;
+        self.resolve_for_origin(&origin).await
+    }
+
+    /// Resolve and cache the favicon for a pre-extracted `origin` (`scheme://host[:port]`)
+    /// without needing to own or clone a full `FeedSource`.
+    pub async fn resolve_for_origin(self: &Arc<Self>, origin: &str) -> Option<PathBuf> {
         if self.cancel.is_cancelled() {
             return None;
         }
-        let origin = origin_for_source(source)?;
-        let key = icon_cache_key(&origin);
+        let key = icon_cache_key(origin);
         if let Some(existing) = self.cached_path(&key) {
             return Some(existing);
         }
@@ -149,7 +163,7 @@ impl SiteIconService {
             }
         }
 
-        let result = self.resolve_origin(&key, &origin).await;
+        let result = self.resolve_origin(&key, origin).await;
 
         {
             let mut guard = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());

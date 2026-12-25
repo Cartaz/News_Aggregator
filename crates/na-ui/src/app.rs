@@ -26,11 +26,12 @@ use iced::{
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use na_core::constants::{AppMeta, UIConstraints};
-use na_core::models::{FeedItem, FeedSource};
+use na_core::feed_link_extractor::origin_for_urls;
+use na_core::models::{CatalogSummary, FeedItem, FeedSource, FeedSourceSummary, MarkReadOutcome};
 use na_core::refresh_state::{RefreshScope, RefreshState};
 use na_core::settings::Settings;
 use na_core::view_models::{
-    ArticleRowData, ScopeKind, SourceRowData, filter_articles, format_relative_time,
+    ArticleRowData, ScopeKind, SourceRowData, filter_article_indices_into, format_relative_time,
     normalize_user_url, previous_article_to_mark_read, viewport_text_scale,
 };
 use na_infra::desktop::{
@@ -222,10 +223,14 @@ pub struct NewsApp {
     scope_id: String,
     scope_title: String,
     source_rows: Vec<SourceRowData>,
+    source_row_index: HashMap<String, usize>,
+    category_row_index: HashMap<String, usize>,
+    source_category: HashMap<String, String>,
+    total_unread: usize,
     selected_source_row: usize,
 
     all_articles: Vec<ArticleRowData>,
-    visible_articles: Vec<ArticleRowData>,
+    visible_article_indices: Vec<usize>,
     article_scroll_id: widget::Id,
     log_scroll_id: widget::Id,
     detail_scroll_id: widget::Id,
@@ -320,9 +325,13 @@ impl NewsApp {
             scope_id: String::new(),
             scope_title: "Tutti gli articoli".to_string(),
             source_rows: Vec::new(),
+            source_row_index: HashMap::new(),
+            category_row_index: HashMap::new(),
+            source_category: HashMap::new(),
+            total_unread: 0,
             selected_source_row: 0,
             all_articles: Vec::new(),
-            visible_articles: Vec::new(),
+            visible_article_indices: Vec::new(),
             article_scroll_id: widget::Id::unique(),
             log_scroll_id: widget::Id::unique(),
             detail_scroll_id: widget::Id::unique(),
@@ -473,10 +482,9 @@ impl NewsApp {
 
     fn sync_all(&mut self) -> Task<Message> {
         self.now_cache = Timestamp::now();
-        let feeds = self.feed_mgr.get_all();
-        let categories = self.feed_mgr.get_categories();
-        let icon_task = self.rebuild_sources(&feeds, &categories);
-        self.reload_articles(&feeds);
+        let summary = self.feed_mgr.get_source_summaries(self.now_cache);
+        let icon_task = self.rebuild_sources(&summary);
+        self.reload_articles(&summary.sources);
         self.restore_selected_article();
         self.update_tray_badge();
         icon_task
@@ -484,29 +492,153 @@ impl NewsApp {
 
     fn sync_navigation(&mut self) -> Task<Message> {
         self.now_cache = Timestamp::now();
-        let feeds = self.feed_mgr.get_all();
-        let categories = self.feed_mgr.get_categories();
-        let icon_task = self.rebuild_sources(&feeds, &categories);
+        let summary = self.feed_mgr.get_source_summaries(self.now_cache);
+        let icon_task = self.rebuild_sources(&summary);
         self.update_tray_badge();
         icon_task
     }
 
     fn update_tray_badge(&mut self) {
-        let count = self.feed_mgr.total_unread_count(self.now_cache);
         if let Some(tray) = self.tray.as_mut() {
-            tray.set_unread_count(count);
+            tray.set_unread_count(self.total_unread);
         }
     }
 
-    fn rebuild_sources(&mut self, feeds: &[FeedSource], categories: &[String]) -> Task<Message> {
+    fn decrement_unread_in_place(&mut self, source_id: &str) -> Task<Message> {
+        let Some(&feed_idx) = self.source_row_index.get(source_id) else {
+            return self.sync_navigation();
+        };
+        let Some(feed_row) = self.source_rows.get_mut(feed_idx) else {
+            return self.sync_navigation();
+        };
+        feed_row.unread_count = feed_row.unread_count.saturating_sub(1);
+        self.total_unread = self.total_unread.saturating_sub(1);
+        if let Some(all_row) = self.source_rows.first_mut()
+            && all_row.kind == ScopeKind::All
+        {
+            all_row.unread_count = all_row.unread_count.saturating_sub(1);
+        }
+        if let Some(cat) = self.source_category.get(source_id)
+            && !cat.is_empty()
+            && let Some(&cat_idx) = self.category_row_index.get(cat)
+            && let Some(cat_row) = self.source_rows.get_mut(cat_idx)
+        {
+            cat_row.unread_count = cat_row.unread_count.saturating_sub(1);
+        }
+        self.update_tray_badge();
+        Task::none()
+    }
+
+    fn sync_single_source(&mut self, source_id: &str) -> Task<Message> {
+        let Some(&feed_idx) = self.source_row_index.get(source_id) else {
+            return self.sync_navigation();
+        };
+        let Ok(summary) = self.feed_mgr.get_source_summary(source_id, self.now_cache) else {
+            return self.sync_navigation();
+        };
+        let cached_cat = self
+            .source_category
+            .get(source_id)
+            .map(String::as_str)
+            .unwrap_or("");
+        if cached_cat != summary.category {
+            return self.sync_navigation();
+        }
+
+        let local_tz = TimeZone::system();
+        let status = format_source_status(summary.enabled, summary.last_updated, &local_tz);
+        let title_str = summary.display_title();
+        let (old_unread, need_icon_check) = {
+            let Some(row) = self.source_rows.get_mut(feed_idx) else {
+                return self.sync_navigation();
+            };
+            let old = row.unread_count;
+            row.unread_count = summary.unread_count;
+            if row.title != title_str {
+                row.title.clear();
+                row.title.push_str(title_str);
+            }
+            if row.status != status {
+                row.status = status;
+            }
+            if row.error != summary.last_error {
+                row.error.clear();
+                row.error.push_str(&summary.last_error);
+            }
+            (
+                old,
+                row.icon_path.is_none() && !self.pending_icons.contains(source_id),
+            )
+        };
+
+        if self.scope_kind == ScopeKind::Feed
+            && self.scope_id == source_id
+            && self.scope_title != title_str
+        {
+            self.scope_title.clear();
+            self.scope_title.push_str(title_str);
+        }
+
+        let new_unread = summary.unread_count;
+        if new_unread != old_unread {
+            let apply_delta = |v: &mut usize| {
+                if new_unread >= old_unread {
+                    *v = v.saturating_add(new_unread - old_unread);
+                } else {
+                    *v = v.saturating_sub(old_unread - new_unread);
+                }
+            };
+            apply_delta(&mut self.total_unread);
+            if let Some(all_row) = self.source_rows.first_mut()
+                && all_row.kind == ScopeKind::All
+            {
+                apply_delta(&mut all_row.unread_count);
+            }
+            if !summary.category.is_empty()
+                && let Some(&cat_idx) = self.category_row_index.get(&summary.category)
+                && let Some(cat_row) = self.source_rows.get_mut(cat_idx)
+            {
+                apply_delta(&mut cat_row.unread_count);
+            }
+            self.update_tray_badge();
+        }
+
+        if need_icon_check
+            && let Some(origin) = origin_for_urls(&summary.url, &summary.resolved_feed_url)
+        {
+            if let Some(p) = self.icon_svc.cached_icon_for_origin(&origin) {
+                let s = p.display().to_string();
+                self.icons.ensure_favicon(&s);
+                if let Some(row) = self.source_rows.get_mut(feed_idx) {
+                    row.icon_path = Some(s);
+                }
+            } else if !self.icon_svc.is_recently_missed_origin(&origin)
+                && self.pending_icons.insert(summary.id.clone())
+            {
+                let svc = Arc::clone(&self.icon_svc);
+                let sid = summary.id;
+                return Task::perform(
+                    async move { (sid, svc.resolve_for_origin(&origin).await) },
+                    |(id, opt)| match opt {
+                        Some(path) => Message::SiteIconResolved(id, path),
+                        None => Message::SiteIconMissed(id),
+                    },
+                );
+            }
+        }
+
+        Task::none()
+    }
+
+    fn rebuild_sources(&mut self, summary: &CatalogSummary) -> Task<Message> {
+        let feeds = &summary.sources;
+        let categories = &summary.categories;
+        self.total_unread = summary.total_unread;
+
         match self.scope_kind {
             ScopeKind::Feed => {
-                if let Some(f) = feeds.iter().find(|f| f.id() == self.scope_id) {
-                    self.scope_title = if f.title.is_empty() {
-                        f.url.clone()
-                    } else {
-                        f.title.clone()
-                    };
+                if let Some(f) = feeds.iter().find(|f| f.id == self.scope_id) {
+                    self.scope_title = f.display_title().to_string();
                 } else {
                     self.scope_kind = ScopeKind::All;
                     self.scope_id.clear();
@@ -524,20 +656,26 @@ impl NewsApp {
             self.scope_title = "Tutti gli articoli".to_string();
         }
 
-        let mut unread_by_cat: HashMap<&str, usize> = HashMap::new();
+        let mut unread_by_cat: HashMap<&str, usize> = HashMap::with_capacity(categories.len());
         for f in feeds {
             if !f.category.is_empty() {
-                *unread_by_cat.entry(f.category.as_str()).or_insert(0) +=
-                    f.unread_count(self.now_cache);
+                *unread_by_cat.entry(f.category.as_str()).or_insert(0) += f.unread_count;
             }
         }
+
+        self.source_row_index.clear();
+        self.source_row_index.reserve(feeds.len());
+        self.category_row_index.clear();
+        self.category_row_index.reserve(categories.len());
+        self.source_category.clear();
+        self.source_category.reserve(feeds.len());
 
         let mut rows = Vec::with_capacity(1 + categories.len() + feeds.len());
         rows.push(SourceRowData {
             kind: ScopeKind::All,
             identifier: String::new(),
             title: "Tutti gli articoli".to_string(),
-            unread_count: self.feed_mgr.total_unread_count(self.now_cache),
+            unread_count: summary.total_unread,
             selected: self.scope_kind == ScopeKind::All,
             status: String::new(),
             error: String::new(),
@@ -546,6 +684,8 @@ impl NewsApp {
         });
 
         for cat in categories {
+            let row_idx = rows.len();
+            self.category_row_index.insert(cat.clone(), row_idx);
             rows.push(SourceRowData {
                 kind: ScopeKind::Category,
                 identifier: cat.clone(),
@@ -559,44 +699,38 @@ impl NewsApp {
             });
         }
 
-        let mut missing_icons: Vec<FeedSource> = Vec::new();
+        let mut missing_icons: Vec<(String, String)> = Vec::new();
         let local_tz = TimeZone::system();
         for (idx, feed) in feeds.iter().enumerate() {
-            let status = match feed.last_updated {
-                _ if !feed.enabled => "In pausa".to_string(),
-                Some(ts) => {
-                    let z = ts.to_zoned(local_tz.clone());
-                    format!("Aggiornato {}", z.strftime("%d/%m %H:%M"))
-                }
-                None => "Mai aggiornato".to_string(),
-            };
-            let cached_path = self.icon_svc.cached_icon_for(feed);
-            let icon_path = match cached_path {
-                Some(p) => {
-                    let s = p.display().to_string();
-                    self.icons.ensure_favicon(&s);
-                    Some(s)
-                }
-                None => {
-                    if !self.icon_svc.is_recently_missed(feed)
-                        && self.pending_icons.insert(feed.id())
-                    {
-                        missing_icons.push(feed.clone());
+            let status = format_source_status(feed.enabled, feed.last_updated, &local_tz);
+            let icon_path = match origin_for_urls(&feed.url, &feed.resolved_feed_url) {
+                Some(origin) => match self.icon_svc.cached_icon_for_origin(&origin) {
+                    Some(p) => {
+                        let s = p.display().to_string();
+                        self.icons.ensure_favicon(&s);
+                        Some(s)
                     }
-                    None
-                }
+                    None => {
+                        if !self.icon_svc.is_recently_missed_origin(&origin)
+                            && self.pending_icons.insert(feed.id.clone())
+                        {
+                            missing_icons.push((feed.id.clone(), origin));
+                        }
+                        None
+                    }
+                },
+                None => None,
             };
-            let fid = feed.id();
+            let row_idx = rows.len();
+            self.source_row_index.insert(feed.id.clone(), row_idx);
+            self.source_category
+                .insert(feed.id.clone(), feed.category.clone());
             rows.push(SourceRowData {
                 kind: ScopeKind::Feed,
-                identifier: fid.clone(),
-                title: if feed.title.is_empty() {
-                    feed.url.clone()
-                } else {
-                    feed.title.clone()
-                },
-                unread_count: feed.unread_count(self.now_cache),
-                selected: self.scope_kind == ScopeKind::Feed && self.scope_id == fid,
+                identifier: feed.id.clone(),
+                title: feed.display_title().to_string(),
+                unread_count: feed.unread_count,
+                selected: self.scope_kind == ScopeKind::Feed && self.scope_id == feed.id,
                 status,
                 error: feed.last_error.clone(),
                 first_feed: idx == 0,
@@ -616,11 +750,10 @@ impl NewsApp {
         }
 
         let svc = Arc::clone(&self.icon_svc);
-        Task::batch(missing_icons.into_iter().map(move |feed| {
+        Task::batch(missing_icons.into_iter().map(move |(sid, origin)| {
             let s = Arc::clone(&svc);
-            let sid = feed.id();
             Task::perform(
-                async move { (sid, s.resolve_for_source(&feed).await) },
+                async move { (sid, s.resolve_for_origin(&origin).await) },
                 |(id, opt)| match opt {
                     Some(path) => Message::SiteIconResolved(id, path),
                     None => Message::SiteIconMissed(id),
@@ -629,19 +762,10 @@ impl NewsApp {
         }))
     }
 
-    fn reload_articles(&mut self, feeds: &[FeedSource]) {
-        let titles: HashMap<String, String> = feeds
+    fn reload_articles(&mut self, feeds: &[FeedSourceSummary]) {
+        let titles: HashMap<&str, &str> = feeds
             .iter()
-            .map(|f| {
-                (
-                    f.id(),
-                    if f.title.is_empty() {
-                        f.url.clone()
-                    } else {
-                        f.title.clone()
-                    },
-                )
-            })
+            .map(|f| (f.id.as_str(), f.display_title()))
             .collect();
         let items = match self.scope_kind {
             ScopeKind::All => self.feed_mgr.get_all_items(500, self.now_cache),
@@ -659,8 +783,8 @@ impl NewsApp {
             .into_iter()
             .map(|item| {
                 let source_title = titles
-                    .get(&item.source_id)
-                    .cloned()
+                    .get(item.source_id.as_str())
+                    .map(|t| (*t).to_string())
                     .unwrap_or_else(|| item.source_id.clone());
                 ArticleRowData { item, source_title }
             })
@@ -670,8 +794,12 @@ impl NewsApp {
     }
 
     fn apply_article_filter(&mut self) {
-        self.visible_articles =
-            filter_articles(&self.all_articles, &self.search_query, self.unread_only);
+        filter_article_indices_into(
+            &self.all_articles,
+            &self.search_query,
+            self.unread_only,
+            &mut self.visible_article_indices,
+        );
     }
 
     fn restore_selected_article(&mut self) {
@@ -680,7 +808,12 @@ impl NewsApp {
             self.selected_article_source.clear();
             return;
         };
-        if let Some(row) = self.visible_articles.iter().find(|r| r.item.id == *sel_id) {
+        if let Some(row) = self
+            .visible_article_indices
+            .iter()
+            .map(|&idx| &self.all_articles[idx])
+            .find(|r| r.item.id == *sel_id)
+        {
             self.selected_article = Some(row.item.clone());
             self.selected_article_source = row.source_title.clone();
         } else {
@@ -691,9 +824,9 @@ impl NewsApp {
 
     fn selected_article_row(&self) -> Option<usize> {
         let sel_id = self.selected_article_id.as_deref()?;
-        self.visible_articles
+        self.visible_article_indices
             .iter()
-            .position(|r| r.item.id == sel_id)
+            .position(|&idx| self.all_articles[idx].item.id == sel_id)
     }
 
     fn selected_source_row_data(&self) -> Option<&SourceRowData> {
@@ -737,12 +870,8 @@ impl NewsApp {
         if self.shutting_down || self.refresh_state.active {
             return Task::none();
         }
-        let total = self
-            .feed_mgr
-            .get_all()
-            .into_iter()
-            .filter(|s| s.enabled)
-            .count();
+        self.now_cache = Timestamp::now();
+        let total = self.feed_mgr.enabled_source_count();
         self.refresh_state.begin(RefreshScope::All, total, "");
         self.refresh_requested_by_user = requested_by_user;
         let cancel = CancellationToken::new();
@@ -1073,36 +1202,58 @@ impl NewsApp {
             }
 
             Message::SelectArticle(idx) => {
-                let Some(row) = self.visible_articles.get(idx).cloned() else {
+                let Some(&all_idx) = self.visible_article_indices.get(idx) else {
+                    return Task::none();
+                };
+                let Some(row) = self.all_articles.get(all_idx) else {
                     return Task::none();
                 };
                 if self.selected_article_id.as_deref() == Some(row.item.id.as_str()) {
                     return Task::none();
                 }
+                let next_item = row.item.clone();
+                let next_source = row.source_title.clone();
                 // Invariant #3: mark PREVIOUSLY open unread article read only on deliberate switch.
                 let prev_to_mark = previous_article_to_mark_read(
                     self.selected_article.as_ref(),
-                    &row.item.id,
+                    &next_item.id,
                     self.settings.mark_read_on_select,
                 )
                 .map(|(s, i)| (s.to_string(), i.to_string()));
 
-                self.selected_article_id = Some(row.item.id.clone());
-                self.selected_article = Some(row.item);
-                self.selected_article_source = row.source_title;
+                self.selected_article_id = Some(next_item.id.clone());
+                self.selected_article = Some(next_item);
+                self.selected_article_source = next_source;
                 let scroll_task = operation::scroll_to(
                     self.detail_scroll_id.clone(),
                     scrollable::AbsoluteOffset { x: 0.0, y: 0.0 },
                 );
 
                 if let Some((src_id, item_id)) = prev_to_mark {
-                    if let Err(err) = self.feed_mgr.mark_read(&src_id, &item_id) {
-                        let toast_task =
-                            self.show_toast("Stato non aggiornato", err.to_string(), true);
-                        return Task::batch([scroll_task, toast_task]);
+                    match self
+                        .feed_mgr
+                        .mark_read_if_unread(&src_id, &item_id, self.now_cache)
+                    {
+                        Ok(MarkReadOutcome::MarkedVisibleUnread) => {
+                            self.apply_read_in_place(&item_id);
+                            return Task::batch([
+                                scroll_task,
+                                self.decrement_unread_in_place(&src_id),
+                            ]);
+                        }
+                        Ok(MarkReadOutcome::MarkedExpired) => {
+                            self.apply_read_in_place(&item_id);
+                            return Task::batch([scroll_task, self.sync_navigation()]);
+                        }
+                        Ok(MarkReadOutcome::AlreadyRead) => {
+                            self.apply_read_in_place(&item_id);
+                        }
+                        Err(err) => {
+                            let toast_task =
+                                self.show_toast("Stato non aggiornato", err.to_string(), true);
+                            return Task::batch([scroll_task, toast_task]);
+                        }
                     }
-                    self.apply_read_in_place(&item_id);
-                    return Task::batch([scroll_task, self.sync_navigation()]);
                 }
                 scroll_task
             }
@@ -1139,11 +1290,24 @@ impl NewsApp {
                 if item.read {
                     return Task::none();
                 }
-                if let Err(err) = self.feed_mgr.mark_read(&item.source_id, &item.id) {
-                    return self.show_toast("Stato non aggiornato", err.to_string(), true);
+                match self
+                    .feed_mgr
+                    .mark_read_if_unread(&item.source_id, &item.id, self.now_cache)
+                {
+                    Ok(MarkReadOutcome::MarkedVisibleUnread) => {
+                        self.apply_read_in_place(&item.id);
+                        self.decrement_unread_in_place(&item.source_id)
+                    }
+                    Ok(MarkReadOutcome::MarkedExpired) => {
+                        self.apply_read_in_place(&item.id);
+                        self.sync_navigation()
+                    }
+                    Ok(MarkReadOutcome::AlreadyRead) => {
+                        self.apply_read_in_place(&item.id);
+                        Task::none()
+                    }
+                    Err(err) => self.show_toast("Stato non aggiornato", err.to_string(), true),
                 }
-                self.apply_read_in_place(&item.id);
-                self.sync_navigation()
             }
 
             Message::RefreshAll => {
@@ -1237,12 +1401,15 @@ impl NewsApp {
                 if row.kind != ScopeKind::Feed {
                     return Task::none();
                 }
-                let Ok(feed) = self.feed_mgr.get(&row.identifier) else {
+                let Ok(feed) = self
+                    .feed_mgr
+                    .get_source_summary(&row.identifier, self.now_cache)
+                else {
                     return Task::none();
                 };
                 self.modal_busy = false;
                 self.modal = Some(ModalState::EditFeed {
-                    source_id: feed.id(),
+                    source_id: feed.id,
                     title: feed.title,
                     category: feed.category,
                     url: feed.url,
@@ -1601,7 +1768,7 @@ impl NewsApp {
                         let next = self.refresh_state.current + 1;
                         self.refresh_state.progress(next, None);
                     }
-                    self.sync_navigation()
+                    self.sync_single_source(&source_id)
                 }
                 FeedEvent::NewItemsAvailable {
                     source_title,
@@ -1628,10 +1795,12 @@ impl NewsApp {
                 self.pending_icons.remove(&source_id);
                 let path_str = path.display().to_string();
                 self.icons.ensure_favicon(&path_str);
-                for row in &mut self.source_rows {
-                    if row.kind == ScopeKind::Feed && row.identifier == source_id {
-                        row.icon_path = Some(path_str.clone());
-                    }
+                if let Some(&idx) = self.source_row_index.get(&source_id)
+                    && let Some(row) = self.source_rows.get_mut(idx)
+                    && row.kind == ScopeKind::Feed
+                    && row.identifier == source_id
+                {
+                    row.icon_path = Some(path_str);
                 }
                 Task::none()
             }
@@ -1646,10 +1815,8 @@ impl NewsApp {
     }
 
     fn apply_read_in_place(&mut self, item_id: &str) {
-        for list in [&mut self.all_articles, &mut self.visible_articles] {
-            if let Some(row) = list.iter_mut().find(|r| r.item.id == item_id) {
-                row.item.read = true;
-            }
+        if let Some(row) = self.all_articles.iter_mut().find(|r| r.item.id == item_id) {
+            row.item.read = true;
         }
         if let Some(sel) = &mut self.selected_article
             && sel.id == item_id
@@ -1745,7 +1912,7 @@ impl NewsApp {
 
         match key {
             Key::Named(keyboard::key::Named::ArrowUp) => {
-                if !self.visible_articles.is_empty() {
+                if !self.visible_article_indices.is_empty() {
                     let next = self
                         .selected_article_row()
                         .map(|r| r.saturating_sub(1))
@@ -1756,8 +1923,8 @@ impl NewsApp {
                 }
             }
             Key::Named(keyboard::key::Named::ArrowDown) => {
-                if !self.visible_articles.is_empty() {
-                    let last = self.visible_articles.len() - 1;
+                if !self.visible_article_indices.is_empty() {
+                    let last = self.visible_article_indices.len() - 1;
                     let next = self
                         .selected_article_row()
                         .map(|r| (r + 1).min(last))
@@ -2362,7 +2529,7 @@ impl NewsApp {
         article_gap: f32,
         fs: f32,
     ) -> Element<'_, Message> {
-        let visible_n = self.visible_articles.len();
+        let visible_n = self.visible_article_indices.len();
         let total_n = self.all_articles.len();
         let count_label = if visible_n == total_n {
             if total_n == 1 {
@@ -2461,7 +2628,7 @@ impl NewsApp {
         let pad = if compact { 10.0 } else { 12.0 };
         let inner_w = (list_w - pad * 2.0).max(180.0);
 
-        let body: Element<'_, Message> = if self.visible_articles.is_empty() {
+        let body: Element<'_, Message> = if self.visible_article_indices.is_empty() {
             let empty_glyph: Element<'_, Message> = match self.icons.empty_article() {
                 Some(h) => iced_image(h).width(28).height(28).into(),
                 None => Space::new().width(28.0).height(28.0).into(),
@@ -2490,7 +2657,7 @@ impl NewsApp {
             // Windowed virtualization: only build & shape `[first - 2 .. last + 2]` visible rows
             // so 200-500 articles never bloat cosmic-text caches or layout time.
             let row_pitch = self.row_pitch();
-            let total_rows = self.visible_articles.len();
+            let total_rows = self.visible_article_indices.len();
             let max_scroll_y = (total_rows as f32 * row_pitch - self.article_viewport_h).max(0.0);
             let clamped_scroll_y = self.article_scroll_y.clamp(0.0, max_scroll_y);
             let first = ((clamped_scroll_y / row_pitch).floor() as usize).saturating_sub(2);
@@ -2503,10 +2670,10 @@ impl NewsApp {
                 col = col.push(Space::new().height(Length::Fixed(start as f32 * row_pitch)));
             }
 
-            for (idx, row_data) in self.visible_articles[start..end]
+            for (idx, row_data) in self.visible_article_indices[start..end]
                 .iter()
                 .enumerate()
-                .map(|(offset, r)| (start + offset, r))
+                .map(|(offset, &all_idx)| (start + offset, &self.all_articles[all_idx]))
             {
                 let selected =
                     self.selected_article_id.as_deref() == Some(row_data.item.id.as_str());
@@ -3209,6 +3376,22 @@ impl NewsApp {
     }
 }
 
+/// Format sidebar status string for one feed source.
+fn format_source_status(
+    enabled: bool,
+    last_updated: Option<Timestamp>,
+    local_tz: &TimeZone,
+) -> String {
+    match last_updated {
+        _ if !enabled => "In pausa".to_string(),
+        Some(ts) => {
+            let z = ts.to_zoned(local_tz.clone());
+            format!("Aggiornato {}", z.strftime("%d/%m %H:%M"))
+        }
+        None => "Mai aggiornato".to_string(),
+    }
+}
+
 /// Height of one row in the log viewer.
 fn log_line_height(font_scale: f32) -> f32 {
     (scaled_px(10.0, font_scale) * 1.4).ceil()
@@ -3635,5 +3818,262 @@ mod tests {
             panic!("edit modal must be open");
         };
         assert!(!enabled);
+    }
+
+    #[test]
+    fn o1_unread_decrement_keeps_feed_category_all_and_total_exact() {
+        use jiff::SignedDuration;
+        use na_core::feed_serializer::serialize_catalog;
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::in_root(dir.path());
+        paths.ensure_user_dirs().unwrap();
+        let now = Timestamp::now();
+
+        let mut f1 = FeedSource::new("https://a.example/feed.xml", "Feed A");
+        f1.category = "Tech".to_string();
+        let sid1 = f1.id();
+        f1.items = vec![
+            FeedItem::from_raw(
+                &sid1,
+                "A1",
+                "https://a.example/1",
+                "",
+                now - SignedDuration::from_mins(1),
+                "",
+                "a1",
+            ),
+            FeedItem::from_raw(
+                &sid1,
+                "A2",
+                "https://a.example/2",
+                "",
+                now - SignedDuration::from_mins(2),
+                "",
+                "a2",
+            ),
+        ];
+
+        let mut f2 = FeedSource::new("https://b.example/feed.xml", "Feed B");
+        f2.category = "Tech".to_string();
+        let sid2 = f2.id();
+        f2.items = vec![FeedItem::from_raw(
+            &sid2,
+            "B1",
+            "https://b.example/1",
+            "",
+            now - SignedDuration::from_mins(3),
+            "",
+            "b1",
+        )];
+
+        let mut f3 = FeedSource::new("https://c.example/feed.xml", "Feed C");
+        let sid3 = f3.id();
+        f3.items = vec![FeedItem::from_raw(
+            &sid3,
+            "C1",
+            "https://c.example/1",
+            "",
+            now - SignedDuration::from_mins(4),
+            "",
+            "c1",
+        )];
+
+        std::fs::write(
+            &paths.feeds_file,
+            serialize_catalog([&f1, &f2, &f3]).unwrap(),
+        )
+        .unwrap();
+        let mut app = app_in(&dir, false);
+        app.settings.mark_read_on_select = true;
+
+        let check_matches_catalog = |app: &NewsApp| {
+            let summary = app.feed_mgr.get_source_summaries(app.now_cache);
+            assert_eq!(app.total_unread, summary.total_unread);
+            assert_eq!(app.source_rows[0].unread_count, summary.total_unread);
+            let tech_expected: usize = summary
+                .sources
+                .iter()
+                .filter(|s| s.category == "Tech")
+                .map(|s| s.unread_count)
+                .sum();
+            let tech_idx = app.category_row_index["Tech"];
+            assert_eq!(app.source_rows[tech_idx].unread_count, tech_expected);
+            for src in &summary.sources {
+                let row_idx = app.source_row_index[&src.id];
+                assert_eq!(app.source_rows[row_idx].unread_count, src.unread_count);
+            }
+        };
+
+        check_matches_catalog(&app);
+        assert_eq!(app.total_unread, 4);
+
+        // Select A1 (stays unread), then switch to A2 (auto-marks A1 read in O(1))
+        let _ = app.update(Message::SelectArticle(0));
+        check_matches_catalog(&app);
+        assert_eq!(app.total_unread, 4);
+
+        let _ = app.update(Message::SelectArticle(1));
+        check_matches_catalog(&app);
+        assert_eq!(app.total_unread, 3);
+        assert!(app.all_articles[0].item.read);
+        assert!(!app.all_articles[1].item.read);
+
+        // Mark currently selected A2 read via MarkSelectedRead
+        let _ = app.update(Message::MarkSelectedRead);
+        check_matches_catalog(&app);
+        assert_eq!(app.total_unread, 2);
+        assert!(app.all_articles[1].item.read);
+
+        // Repeat MarkSelectedRead on already-read A2 must NOT double-decrement
+        let _ = app.update(Message::MarkSelectedRead);
+        check_matches_catalog(&app);
+        assert_eq!(app.total_unread, 2);
+
+        // Select uncategorized C1 and mark read
+        let _ = app.update(Message::SelectArticle(3));
+        let _ = app.update(Message::MarkSelectedRead);
+        check_matches_catalog(&app);
+        assert_eq!(app.total_unread, 1);
+    }
+
+    #[test]
+    fn single_source_refresh_event_updates_only_changed_row_and_deltas_accurately() {
+        use jiff::SignedDuration;
+        use na_core::feed_serializer::serialize_catalog;
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::in_root(dir.path());
+        paths.ensure_user_dirs().unwrap();
+        let now = Timestamp::now();
+
+        let mut f1 = FeedSource::new("https://a.example/feed.xml", "Feed A");
+        f1.category = "News".to_string();
+        let sid1 = f1.id();
+        f1.items = vec![
+            FeedItem::from_raw(
+                &sid1,
+                "A1",
+                "https://a.example/1",
+                "",
+                now - SignedDuration::from_mins(1),
+                "",
+                "a1",
+            ),
+            FeedItem::from_raw(
+                &sid1,
+                "A2",
+                "https://a.example/2",
+                "",
+                now - SignedDuration::from_mins(2),
+                "",
+                "a2",
+            ),
+        ];
+
+        let mut f2 = FeedSource::new("https://b.example/feed.xml", "Feed B");
+        f2.category = "News".to_string();
+        let sid2 = f2.id();
+        f2.items = vec![FeedItem::from_raw(
+            &sid2,
+            "B1",
+            "https://b.example/1",
+            "",
+            now - SignedDuration::from_mins(3),
+            "",
+            "b1",
+        )];
+
+        std::fs::write(&paths.feeds_file, serialize_catalog([&f1, &f2]).unwrap()).unwrap();
+        let mut app = app_in(&dir, false);
+        assert_eq!(app.total_unread, 3);
+
+        // Mutate read state in FeedManager directly (simulating a refresh that reduced unread count)
+        app.feed_mgr.mark_read(&sid1, &f1.items[0].id).unwrap();
+        app.refresh_state.begin(RefreshScope::All, 2, "");
+        let _ = app.update(Message::FeedEventReceived(
+            FeedEvent::FeedRefreshCompleted {
+                source_id: sid1.clone(),
+                url: f1.url.clone(),
+                title: f1.title.clone(),
+                new_count: 0,
+                total_count: 2,
+                not_modified: true,
+            },
+        ));
+
+        assert_eq!(app.refresh_state.current, 1);
+        assert_eq!(app.total_unread, 2);
+        assert_eq!(app.source_rows[0].unread_count, 2);
+        let news_idx = app.category_row_index["News"];
+        assert_eq!(app.source_rows[news_idx].unread_count, 2);
+        let f1_idx = app.source_row_index[&sid1];
+        assert_eq!(app.source_rows[f1_idx].unread_count, 1);
+        let f2_idx = app.source_row_index[&sid2];
+        assert_eq!(app.source_rows[f2_idx].unread_count, 1);
+    }
+
+    #[test]
+    fn visible_article_indices_filtering_selection_and_keyboard_navigation() {
+        use jiff::SignedDuration;
+        use na_core::feed_serializer::serialize_catalog;
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::in_root(dir.path());
+        paths.ensure_user_dirs().unwrap();
+        let now = Timestamp::now();
+
+        let mut f1 = FeedSource::new("https://a.example/feed.xml", "TechDaily");
+        let sid1 = f1.id();
+        let mut read_item = FeedItem::from_raw(
+            &sid1,
+            "Caffè Rust",
+            "https://a.example/1",
+            "Read",
+            now - SignedDuration::from_mins(1),
+            "",
+            "1",
+        );
+        read_item.read = true;
+        let unread_item = FeedItem::from_raw(
+            &sid1,
+            "Kernel Caffè",
+            "https://a.example/2",
+            "Unread",
+            now - SignedDuration::from_mins(2),
+            "",
+            "2",
+        );
+        let other_item = FeedItem::from_raw(
+            &sid1,
+            "Wayland Guide",
+            "https://a.example/3",
+            "Other",
+            now - SignedDuration::from_mins(3),
+            "",
+            "3",
+        );
+        f1.items = vec![read_item, unread_item.clone(), other_item];
+
+        std::fs::write(&paths.feeds_file, serialize_catalog([&f1]).unwrap()).unwrap();
+        let mut app = app_in(&dir, false);
+        assert_eq!(app.all_articles.len(), 3);
+        assert_eq!(app.visible_article_indices, vec![0, 1, 2]);
+
+        // Unicode case-insensitive search narrows visible indices without cloning ArticleRowData
+        let _ = app.update(Message::SearchChanged("CAFFÈ".to_string()));
+        assert_eq!(app.visible_article_indices, vec![0, 1]);
+
+        // ToggleUnreadOnly keeps only unread matching article (index 1 in all_articles)
+        let _ = app.update(Message::ToggleUnreadOnly);
+        assert_eq!(app.visible_article_indices, vec![1]);
+
+        // Selecting visible row 0 selects all_articles[1]
+        let _ = app.update(Message::SelectArticle(0));
+        assert_eq!(
+            app.selected_article_id.as_deref(),
+            Some(unread_item.id.as_str())
+        );
+        assert_eq!(app.selected_article_row(), Some(0));
     }
 }

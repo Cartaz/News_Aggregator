@@ -11,6 +11,7 @@ use na_core::feed_discovery::{
 };
 use na_core::feed_link_extractor::{
     extract_feed_links, extract_icon_links, icon_cache_key, icon_extension, origin_for_source,
+    origin_for_urls,
 };
 use na_core::feed_parser::{parse_feed_bytes, strip_html, truncate};
 use na_core::feed_serializer::{
@@ -18,12 +19,13 @@ use na_core::feed_serializer::{
     serialize_source,
 };
 use na_core::item_identity::{canonicalize_url, make_feed_id, make_item_id};
-use na_core::models::{FeedItem, FeedSource};
+use na_core::models::{FeedItem, FeedSource, MarkReadOutcome, is_items_sorted_desc};
 use na_core::refresh_state::{RefreshScope, RefreshState};
 use na_core::settings::Settings;
 use na_core::view_models::{
-    ArticleRowData, filter_articles, format_relative_time, normalize_user_url,
-    previous_article_to_mark_read, validate_external_url, viewport_text_scale,
+    ArticleRowData, filter_article_indices, filter_article_indices_into, filter_articles,
+    format_relative_time, normalize_user_url, previous_article_to_mark_read, validate_external_url,
+    viewport_text_scale,
 };
 
 fn ts(iso: &str) -> Timestamp {
@@ -759,4 +761,241 @@ fn view_models_filtering_mark_read_and_url_validation() {
     assert!((viewport_text_scale(900.0) - 0.94).abs() < 1e-6);
     assert!((viewport_text_scale(2560.0) - 1.16).abs() < 1e-6);
     assert_eq!(FeedDefaults::MAX_ITEM_AGE_HOURS, 48);
+}
+
+#[test]
+fn feed_source_summary_sorted_replace_and_mark_read_at() {
+    let now = ts("2026-08-21T10:00:00Z");
+    let mut source = FeedSource::new("https://example.com/feed.xml", "");
+    source.category = "Tech".to_string();
+    source.resolved_feed_url = "https://feeds.example.com/atom.xml".to_string();
+    source.http_etag = "\"v2\"".to_string();
+    source.http_last_modified = "Fri, 21 Aug 2026 09:00:00 GMT".to_string();
+
+    // Insert older item first, newer item second: replace_items_counting must leave
+    // items sorted newest-first AND keep undated items clamped without breaking order.
+    let older = FeedItem::from_raw(
+        source.id(),
+        "Older",
+        "https://example.com/older",
+        "",
+        now - SignedDuration::from_hours(10),
+        "",
+        "g-old",
+    );
+    let expired = FeedItem::from_raw(
+        source.id(),
+        "Expired",
+        "https://example.com/expired",
+        "",
+        now - SignedDuration::from_hours(60),
+        "",
+        "g-exp",
+    );
+    let newer = FeedItem::from_raw(
+        source.id(),
+        "Newer",
+        "https://example.com/newer",
+        "",
+        now - SignedDuration::from_hours(1),
+        "",
+        "g-new",
+    );
+
+    let count = source.replace_items_counting([expired.clone(), older.clone(), newer.clone()], now);
+    assert_eq!(count, 3);
+    assert!(is_items_sorted_desc(&source.items));
+    assert_eq!(source.items[0].guid, "g-new");
+    assert_eq!(source.items[1].guid, "g-old");
+    assert_eq!(source.items[2].guid, "g-exp");
+
+    // Re-ingest `older` with `published = now` (simulating undated entry): clamping to
+    // `min(now, old)` must STILL preserve newest-first ordering!
+    let older_undated = FeedItem::from_raw(
+        source.id(),
+        "Older",
+        "https://example.com/older",
+        "",
+        now,
+        "",
+        "g-old",
+    );
+    let count2 = source.replace_items_counting([older_undated, newer.clone()], now);
+    assert_eq!(count2, 0);
+    assert!(is_items_sorted_desc(&source.items));
+    assert_eq!(source.items[0].guid, "g-new");
+    assert_eq!(source.items[1].guid, "g-old");
+    assert_eq!(
+        source.items[1].published,
+        now - SignedDuration::from_hours(10)
+    );
+
+    // Summary metadata accuracy (display_title falls back to url when title is empty)
+    let summary = source.summary(now);
+    assert_eq!(summary.id, source.id());
+    assert_eq!(summary.display_title(), "https://example.com/feed.xml");
+    assert_eq!(summary.category, "Tech");
+    assert_eq!(summary.unread_count, 2);
+    assert_eq!(summary.item_count, 2);
+    assert_eq!(
+        origin_for_urls(&summary.url, &summary.resolved_feed_url),
+        origin_for_source(&source)
+    );
+
+    // mark_read_at outcomes: visible unread -> already read; expired -> MarkedExpired; missing -> None
+    let new_id = source.items[0].id.clone();
+    assert_eq!(
+        source.mark_read_at(&new_id, now),
+        Some(MarkReadOutcome::MarkedVisibleUnread)
+    );
+    assert_eq!(
+        source.mark_read_at(&new_id, now),
+        Some(MarkReadOutcome::AlreadyRead)
+    );
+    assert_eq!(source.mark_read_at("missing-id", now), None);
+
+    source.items.push(expired.clone());
+    assert_eq!(
+        source.mark_read_at(&expired.id, now),
+        Some(MarkReadOutcome::MarkedExpired)
+    );
+}
+
+#[test]
+fn filter_article_indices_matches_unicode_and_ascii_identically_to_reference() {
+    let now = ts("2026-08-21T10:00:00Z");
+    let make_row = |id: &str, title: &str, src: &str, summary: &str, author: &str, read: bool| {
+        let mut item = FeedItem::from_raw(
+            "s1",
+            title,
+            &format!("https://ex.com/{id}"),
+            summary,
+            now,
+            author,
+            id,
+        );
+        item.read = read;
+        ArticleRowData {
+            item,
+            source_title: src.to_string(),
+        }
+    };
+
+    let rows = vec![
+        make_row(
+            "1",
+            "Rust & Wayland",
+            "SysBlog",
+            "Zero-copy rendering",
+            "Alice",
+            false,
+        ),
+        make_row(
+            "2",
+            "Caffè e Novità",
+            "Giornale",
+            "Perché scegliere Linux",
+            "Mario",
+            false,
+        ),
+        make_row(
+            "3",
+            "ÜBER Architecture",
+            "TechDE",
+            "Große Leistung",
+            "Jürgen",
+            true,
+        ),
+        make_row(
+            "4",
+            "İstanbul Guide",
+            "Travel",
+            "Bosphorus ferry",
+            "İrem",
+            false,
+        ),
+        make_row(
+            "5",
+            "Temperature in \u{212a}elvin",
+            "Science",
+            "Absolute zero",
+            "Dr. \u{212a}",
+            false,
+        ),
+        make_row("6", "日本語ニュース", "Tokyo", "東京の天気", "佐藤", true),
+        make_row(
+            "7",
+            "A very long query target string exceeding sixty four ASCII bytes for heap path testing",
+            "LongSrc",
+            "Details",
+            "Bob",
+            false,
+        ),
+    ];
+
+    let reference = |query: &str, unread_only: bool| -> Vec<usize> {
+        let q = query.trim().to_lowercase();
+        rows.iter()
+            .enumerate()
+            .filter(|(_, row)| {
+                (!unread_only || !row.item.read)
+                    && (q.is_empty()
+                        || row.item.title.to_lowercase().contains(&q)
+                        || row.source_title.to_lowercase().contains(&q)
+                        || row.item.summary.to_lowercase().contains(&q)
+                        || row.item.author.to_lowercase().contains(&q))
+            })
+            .map(|(i, _)| i)
+            .collect()
+    };
+
+    let queries = [
+        "",
+        "   ",
+        "rust",
+        "WAYLAND",
+        "zero-copy",
+        "alice",
+        "sysblog",
+        "caffè",
+        "CAFFÈ",
+        "perché",
+        "PERCHÉ",
+        "über",
+        "große",
+        "jürgen",
+        "istanbul",
+        "i",
+        "irem",
+        "kelvin",
+        "k",
+        "\u{212a}elvin",
+        "日本語",
+        "東京",
+        "exceeding sixty four ascii bytes for heap path testing",
+        "nonexistent-xyz",
+    ];
+
+    let mut reused = Vec::new();
+    for query in queries {
+        for unread_only in [false, true] {
+            let expected = reference(query, unread_only);
+            let got = filter_article_indices(&rows, query, unread_only);
+            assert_eq!(
+                got, expected,
+                "mismatch for query={query:?} unread_only={unread_only}"
+            );
+
+            filter_article_indices_into(&rows, query, unread_only, &mut reused);
+            assert_eq!(
+                reused, expected,
+                "into mismatch for query={query:?} unread_only={unread_only}"
+            );
+
+            let via_compat = filter_articles(&rows, query, unread_only);
+            let expected_rows: Vec<ArticleRowData> =
+                expected.iter().map(|&i| rows[i].clone()).collect();
+            assert_eq!(via_compat, expected_rows);
+        }
+    }
 }

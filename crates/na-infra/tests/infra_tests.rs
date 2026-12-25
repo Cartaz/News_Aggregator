@@ -16,7 +16,8 @@ use std::time::Duration;
 use jiff::{SignedDuration, Timestamp};
 use na_core::error::FeedError;
 use na_core::feed_link_extractor::icon_cache_key;
-use na_core::models::FeedSource;
+use na_core::feed_serializer::serialize_catalog;
+use na_core::models::{FeedItem, FeedSource, MarkReadOutcome, age_cutoff, is_items_sorted_desc};
 use na_infra::desktop::render_tray_icon_argb32;
 use na_infra::diagnostics::read_log_tail;
 use na_infra::feed_manager::{FeedEvent, FeedManager};
@@ -888,4 +889,346 @@ fn data_from_earlier_releases_loads_and_round_trips() {
     assert_eq!(reloaded.get_all()[1].title, "Nuovo nome");
     assert!(corrupt_copies(&paths.data_dir).is_empty());
     assert!(corrupt_copies(&paths.config_dir).is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// 6. Metadata summaries, k-way BinaryHeap top-K equivalence & cutoff boundary
+// ---------------------------------------------------------------------------
+
+#[test]
+fn top_k_heap_merge_matches_full_sort_with_ties_cutoff_and_legacy_unsorted_feeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("feeds.json");
+    let now = "2026-12-25T12:00:00Z".parse::<Timestamp>().unwrap();
+    let cutoff = age_cutoff(now);
+
+    // Feed 0 (Tech): sorted descending, includes exact cutoff boundary + 1ns below cutoff
+    let mut f0 = FeedSource::new("https://f0.example/rss.xml", "Feed Zero");
+    f0.category = "Tech".to_string();
+    let sid0 = f0.id();
+    let mut f0_a = FeedItem::from_raw(
+        &sid0,
+        "F0-Newest",
+        "https://f0.example/1",
+        "",
+        now - SignedDuration::from_mins(10),
+        "",
+        "f0-1",
+    );
+    f0_a.read = true;
+    let f0_b = FeedItem::from_raw(
+        &sid0,
+        "F0-Tie",
+        "https://f0.example/2",
+        "",
+        now - SignedDuration::from_hours(2),
+        "",
+        "f0-2",
+    );
+    let f0_c = FeedItem::from_raw(
+        &sid0,
+        "F0-ExactCutoff",
+        "https://f0.example/3",
+        "",
+        cutoff,
+        "",
+        "f0-3",
+    );
+    let f0_d = FeedItem::from_raw(
+        &sid0,
+        "F0-Expired1ns",
+        "https://f0.example/4",
+        "",
+        cutoff - SignedDuration::from_nanos(1),
+        "",
+        "f0-4",
+    );
+    f0.items = vec![f0_a, f0_b, f0_c, f0_d];
+
+    // Feed 1 (Tech): UNSORTED legacy feed (oldest first!) + same timestamp tie with Feed 0
+    let mut f1 = FeedSource::new("https://f1.example/rss.xml", "Feed One");
+    f1.category = "Tech".to_string();
+    let sid1 = f1.id();
+    let f1_old = FeedItem::from_raw(
+        &sid1,
+        "F1-Expired",
+        "https://f1.example/old",
+        "",
+        cutoff - SignedDuration::from_hours(5),
+        "",
+        "f1-old",
+    );
+    let f1_tie_a = FeedItem::from_raw(
+        &sid1,
+        "F1-TieA",
+        "https://f1.example/ta",
+        "",
+        now - SignedDuration::from_hours(2),
+        "",
+        "f1-ta",
+    );
+    let f1_tie_b = FeedItem::from_raw(
+        &sid1,
+        "F1-TieB",
+        "https://f1.example/tb",
+        "",
+        now - SignedDuration::from_hours(2),
+        "",
+        "f1-tb",
+    );
+    let f1_new = FeedItem::from_raw(
+        &sid1,
+        "F1-VeryNew",
+        "https://f1.example/new",
+        "",
+        now - SignedDuration::from_mins(5),
+        "",
+        "f1-new",
+    );
+    f1.items = vec![f1_old, f1_tie_a, f1_tie_b, f1_new];
+
+    // Feed 2 (Science): all expired
+    let mut f2 = FeedSource::new("https://f2.example/rss.xml", "Feed Two");
+    f2.category = "Science".to_string();
+    f2.enabled = false;
+    let sid2 = f2.id();
+    f2.items = vec![FeedItem::from_raw(
+        &sid2,
+        "F2-Expired",
+        "https://f2.example/1",
+        "",
+        cutoff - SignedDuration::from_secs(1),
+        "",
+        "f2-1",
+    )];
+
+    // Feed 3 (News): single recent item
+    let mut f3 = FeedSource::new("https://f3.example/rss.xml", "");
+    f3.category = "News".to_string();
+    let sid3 = f3.id();
+    f3.items = vec![FeedItem::from_raw(
+        &sid3,
+        "F3-Mid",
+        "https://f3.example/1",
+        "",
+        now - SignedDuration::from_hours(1),
+        "",
+        "f3-1",
+    )];
+
+    let json = serialize_catalog([&f0, &f1, &f2, &f3]).unwrap();
+    fs::write(&path, json).unwrap();
+
+    let mgr = FeedManager::new(path, MockHttp::from_queue(vec![]));
+
+    // Legacy on-disk order preserved by get_all()
+    let all_sources = mgr.get_all();
+    assert_eq!(all_sources[1].items[0].title, "F1-Expired");
+    assert_eq!(all_sources[1].items[3].title, "F1-VeryNew");
+
+    // Reference full stable sort in deterministic catalog order
+    let mut ref_all: Vec<FeedItem> = all_sources
+        .iter()
+        .flat_map(|s| s.items.iter())
+        .filter(|it| it.published >= cutoff)
+        .cloned()
+        .collect();
+    ref_all.sort_by_key(|a| std::cmp::Reverse(a.published));
+
+    // Verify exact order & tie-breakers for every limit (0, 1, 3, 5, 7, 500, usize::MAX)
+    for limit in [0, 1, 2, 3, 5, 7, 500, usize::MAX] {
+        let expected: Vec<FeedItem> = ref_all.iter().take(limit).cloned().collect();
+        let got = mgr.get_all_items(limit, now);
+        assert_eq!(got, expected, "get_all_items mismatch for limit={limit}");
+    }
+
+    // Verify exact cutoff inclusion/exclusion
+    let all_visible = mgr.get_all_items(500, now);
+    assert!(all_visible.iter().any(|i| i.title == "F0-ExactCutoff"));
+    assert!(!all_visible.iter().any(|i| i.title == "F0-Expired1ns"));
+
+    // Category queries (multi-feed Tech, single-feed News, all-expired Science, missing)
+    let mut ref_tech: Vec<FeedItem> = all_sources
+        .iter()
+        .filter(|s| s.category == "Tech")
+        .flat_map(|s| s.items.iter())
+        .filter(|it| it.published >= cutoff)
+        .cloned()
+        .collect();
+    ref_tech.sort_by_key(|a| std::cmp::Reverse(a.published));
+    for limit in [0, 1, 3, 6, 500] {
+        assert_eq!(
+            mgr.get_items_by_category("Tech", limit, now),
+            ref_tech.iter().take(limit).cloned().collect::<Vec<_>>(),
+            "Tech category mismatch for limit={limit}"
+        );
+    }
+    assert_eq!(mgr.get_items_by_category("News", 10, now).len(), 1);
+    assert!(mgr.get_items_by_category("Science", 10, now).is_empty());
+    assert!(mgr.get_items_by_category("Unknown", 10, now).is_empty());
+
+    // Single-feed queries (both sorted f0 and legacy unsorted f1)
+    let f1_got = mgr.get_items_for_feed(&sid1, 10, now).unwrap();
+    assert_eq!(
+        f1_got.iter().map(|i| i.title.as_str()).collect::<Vec<_>>(),
+        vec!["F1-VeryNew", "F1-TieA", "F1-TieB"]
+    );
+    assert_eq!(mgr.get_items_for_feed(&sid0, 2, now).unwrap().len(), 2);
+    assert!(mgr.get_items_for_feed(&sid0, 0, now).unwrap().is_empty());
+
+    // Metadata summary APIs
+    let summary = mgr.get_source_summaries(now);
+    assert_eq!(summary.sources.len(), 4);
+    assert_eq!(summary.categories, vec!["News", "Science", "Tech"]);
+    // Unread visible: f0 has 2 (f0_a is read, f0_b+f0_c unread), f1 has 3, f2 has 0, f3 has 1 -> 6
+    assert_eq!(summary.total_unread, 6);
+    assert_eq!(mgr.total_unread_count(now), 6);
+    assert_eq!(summary.sources[0].unread_count, 2);
+    assert_eq!(summary.sources[1].unread_count, 3);
+    assert_eq!(summary.sources[2].unread_count, 0);
+    assert_eq!(summary.sources[3].unread_count, 1);
+    assert_eq!(
+        summary.sources[3].display_title(),
+        "https://f3.example/rss.xml"
+    );
+    assert_eq!(mgr.enabled_source_count(), 3);
+
+    let single = mgr.get_source_summary(&sid1, now).unwrap();
+    assert_eq!(single, summary.sources[1]);
+
+    // mark_read_if_unread transitions
+    let f1_new_id = f1_got[0].id.clone();
+    assert_eq!(
+        mgr.mark_read_if_unread(&sid1, &f1_new_id, now).unwrap(),
+        MarkReadOutcome::MarkedVisibleUnread
+    );
+    assert_eq!(
+        mgr.mark_read_if_unread(&sid1, &f1_new_id, now).unwrap(),
+        MarkReadOutcome::AlreadyRead
+    );
+    assert_eq!(mgr.total_unread_count(now), 5);
+    assert_eq!(mgr.get_source_summary(&sid1, now).unwrap().unread_count, 2);
+
+    // Expired item reports MarkedExpired without changing visible unread count
+    let expired_id = all_sources[0].items[3].id.clone();
+    assert_eq!(
+        mgr.mark_read_if_unread(&sid0, &expired_id, now).unwrap(),
+        MarkReadOutcome::MarkedExpired
+    );
+    assert_eq!(mgr.total_unread_count(now), 5);
+}
+
+#[tokio::test]
+async fn refresh_all_304_and_503_preserve_items_and_sorted_invariant() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("feeds.json");
+    let now = Timestamp::now();
+    let mut f0 = FeedSource::new("https://ok.example/feed.xml", "OK");
+    f0.http_etag = "\"e1\"".to_string();
+    let sid0 = f0.id();
+    f0.items = vec![
+        FeedItem::from_raw(
+            &sid0,
+            "New",
+            "https://ok.example/1",
+            "",
+            now - SignedDuration::from_mins(5),
+            "",
+            "g1",
+        ),
+        FeedItem::from_raw(
+            &sid0,
+            "Old",
+            "https://ok.example/2",
+            "",
+            now - SignedDuration::from_hours(2),
+            "",
+            "g2",
+        ),
+    ];
+    let mut f1 = FeedSource::new("https://err.example/feed.xml", "Err");
+    let sid1 = f1.id();
+    f1.items = vec![FeedItem::from_raw(
+        &sid1,
+        "Keep",
+        "https://err.example/1",
+        "",
+        now - SignedDuration::from_mins(10),
+        "",
+        "e1",
+    )];
+    fs::write(&path, serialize_catalog([&f0, &f1]).unwrap()).unwrap();
+
+    let mock = MockHttp::with_feed_handler(Box::new(|req, _| {
+        let url = req.url.to_string();
+        let etag = req.etag.to_string();
+        let res = if url.contains("ok.example") {
+            Ok(HttpFetchResult {
+                content: Vec::new(),
+                etag,
+                last_modified: String::new(),
+                not_modified: true,
+                final_url: url,
+                content_type: String::new(),
+            })
+        } else {
+            Err(FeedError::fetch(url, "HTTP 503", Some(503)))
+        };
+        Box::pin(async move { res })
+    }));
+
+    let mgr = FeedManager::new(path, mock);
+    let report = mgr
+        .refresh_all(|_, _, _| {}, CancellationToken::new())
+        .await;
+    assert_eq!((report.success, report.failed, report.cancelled), (1, 1, 0));
+    assert!(!mgr.has_pending_changes());
+    let ok_src = mgr.get(&sid0).unwrap();
+    assert_eq!(ok_src.items.len(), 2);
+    assert!(is_items_sorted_desc(&ok_src.items));
+    assert!(ok_src.last_error.is_empty());
+    let err_src = mgr.get(&sid1).unwrap();
+    assert_eq!(err_src.items.len(), 1);
+    assert!(err_src.last_error.contains("503"));
+}
+
+#[tokio::test]
+async fn site_icon_service_resolve_for_origin_matches_resolve_for_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache_dir = dir.path().join("icons");
+    let png = fs::read(fixture("icon.png")).unwrap();
+    let png_clone = png.clone();
+    let mock = MockHttp::with_resource_handler(Box::new(move |url| {
+        if url == "https://origin-test.example/" {
+            Ok(HttpFetchResult {
+                content: b"<html><head><link rel=\"icon\" href=\"/icon.png\"></head></html>"
+                    .to_vec(),
+                etag: String::new(),
+                last_modified: String::new(),
+                not_modified: false,
+                final_url: url.to_string(),
+                content_type: "text/html".to_string(),
+            })
+        } else if url == "https://origin-test.example/icon.png" {
+            Ok(HttpFetchResult {
+                content: png_clone.clone(),
+                etag: String::new(),
+                last_modified: String::new(),
+                not_modified: false,
+                final_url: url.to_string(),
+                content_type: "image/png".to_string(),
+            })
+        } else {
+            Err(FeedError::fetch(url, "not found", Some(404)))
+        }
+    }));
+
+    let svc = SiteIconService::new(cache_dir, mock.clone());
+    let origin = "https://origin-test.example";
+    assert_eq!(svc.cached_icon_for_origin(origin), None);
+    assert!(!svc.is_recently_missed_origin(origin));
+    let resolved = svc.resolve_for_origin(origin).await.unwrap();
+    assert_eq!(svc.cached_icon_for_origin(origin), Some(resolved.clone()));
+    let source = FeedSource::new("https://origin-test.example/rss.xml", "Origin");
+    assert_eq!(svc.cached_icon_for(&source), Some(resolved));
 }

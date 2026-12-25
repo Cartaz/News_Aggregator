@@ -1,7 +1,8 @@
 //! Central feed catalog, two-speed persistence, bounded concurrent refresh,
 //! source epoch staleness protection, and domain events.
 
-use std::collections::{BTreeSet, HashMap};
+use std::cmp::Ordering;
+use std::collections::{BTreeSet, BinaryHeap, HashMap};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::PathBuf;
@@ -12,7 +13,10 @@ use jiff::{SignedDuration, Timestamp};
 use na_core::constants::FeedDefaults;
 use na_core::error::FeedError;
 use na_core::feed_serializer::{deserialize_catalog_str, serialize_catalog};
-use na_core::models::{FeedItem, FeedSource, age_cutoff};
+use na_core::models::{
+    CatalogSummary, FeedItem, FeedSource, FeedSourceSummary, MarkReadOutcome, age_cutoff,
+    is_items_sorted_desc,
+};
 use suite_platform::atomic_write_text;
 use tokio::sync::{Semaphore, broadcast};
 use tokio::task::JoinSet;
@@ -73,10 +77,57 @@ struct ProvisionalFeed {
     retry_at: Timestamp,
 }
 
+/// Metadata-only fetch state for refreshing a source without cloning its `items`.
+#[derive(Clone)]
+struct SourceFetchTarget {
+    id: String,
+    url: String,
+    resolved_feed_url: String,
+    http_etag: String,
+    http_last_modified: String,
+}
+
+/// Lightweight commit summary returned from under the catalog lock (no `FeedItem` clones).
+struct CommitSummary {
+    url: String,
+    title: String,
+    total_count: usize,
+    new_count: usize,
+    first_fetch: bool,
+}
+
+/// Max-heap cursor for deterministic k-way top-K merge (`published DESC`, then
+/// catalog feed order `feed_idx ASC`, then intra-feed order `pos ASC`).
+#[derive(Copy, Clone, Eq, PartialEq)]
+struct TopKCursor {
+    published: Timestamp,
+    feed_idx: usize,
+    pos: usize,
+}
+
+impl Ord for TopKCursor {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.published
+            .cmp(&other.published)
+            .then_with(|| other.feed_idx.cmp(&self.feed_idx))
+            .then_with(|| other.pos.cmp(&self.pos))
+    }
+}
+
+impl PartialOrd for TopKCursor {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 struct CatalogState {
     /// Insertion order of `sources`.
     order: Vec<String>,
     sources: HashMap<String, FeedSource>,
+    /// Optional descending-by-`published` index map ONLY for legacy feeds loaded from
+    /// disk whose `items` were not already sorted newest-first. Preserves exact on-disk
+    /// order for `get_all()` while guaranteeing O(K log F) top-K merges and cutoff pruning.
+    unsorted_indices: HashMap<String, Vec<usize>>,
     source_epochs: HashMap<String, u64>,
     provisional_feeds: HashMap<String, ProvisionalFeed>,
     next_source_epoch: u64,
@@ -93,6 +144,7 @@ impl CatalogState {
         Self {
             order: Vec::new(),
             sources: HashMap::new(),
+            unsorted_indices: HashMap::new(),
             source_epochs: HashMap::new(),
             provisional_feeds: HashMap::new(),
             next_source_epoch: 0,
@@ -121,6 +173,169 @@ impl CatalogState {
             .filter_map(|id| self.sources.get(id).cloned())
             .collect()
     }
+
+    fn unread_count_for(&self, id: &str, src: &FeedSource, cutoff: Timestamp) -> usize {
+        if let Some(indices) = self.unsorted_indices.get(id) {
+            let mut count = 0usize;
+            for &idx in indices {
+                let item = &src.items[idx];
+                if item.published < cutoff {
+                    break;
+                }
+                if !item.read {
+                    count += 1;
+                }
+            }
+            count
+        } else {
+            let mut count = 0usize;
+            for item in &src.items {
+                if item.published < cutoff {
+                    break;
+                }
+                if !item.read {
+                    count += 1;
+                }
+            }
+            count
+        }
+    }
+
+    fn summary_for(&self, id: &str, src: &FeedSource, cutoff: Timestamp) -> FeedSourceSummary {
+        FeedSourceSummary {
+            id: id.to_string(),
+            url: src.url.clone(),
+            resolved_feed_url: src.resolved_feed_url.clone(),
+            title: src.title.clone(),
+            category: src.category.clone(),
+            enabled: src.enabled,
+            last_updated: src.last_updated,
+            last_error: src.last_error.clone(),
+            http_etag: src.http_etag.clone(),
+            http_last_modified: src.http_last_modified.clone(),
+            unread_count: self.unread_count_for(id, src, cutoff),
+            item_count: src.items.len(),
+        }
+    }
+
+    fn collect_top_k(
+        &self,
+        category_filter: Option<&str>,
+        limit: usize,
+        cutoff: Timestamp,
+    ) -> Vec<FeedItem> {
+        if limit == 0 {
+            return Vec::new();
+        }
+
+        // Gather references to matching feeds in deterministic catalog order (`self.order`).
+        let mut feeds: Vec<(&[FeedItem], Option<&[usize]>)> = Vec::new();
+        let mut total_items = 0usize;
+        for id in &self.order {
+            let Some(src) = self.sources.get(id) else {
+                continue;
+            };
+            if let Some(cat) = category_filter
+                && src.category != cat
+            {
+                continue;
+            }
+            if src.items.is_empty() {
+                continue;
+            }
+            let order = self.unsorted_indices.get(id).map(Vec::as_slice);
+            let first = match order {
+                Some(indices) => &src.items[indices[0]],
+                None => &src.items[0],
+            };
+            // Since the feed view is sorted descending, if its newest item is already
+            // older than `cutoff`, the entire feed has zero visible items.
+            if first.published < cutoff {
+                continue;
+            }
+            total_items = total_items.saturating_add(src.items.len());
+            feeds.push((src.items.as_slice(), order));
+        }
+
+        if feeds.is_empty() {
+            return Vec::new();
+        }
+
+        // Single matching feed fast-path: zero heap allocation.
+        if feeds.len() == 1 {
+            let (items, order) = feeds[0];
+            return Self::take_feed_top_k(items, order, limit, cutoff);
+        }
+
+        let mut initial = Vec::with_capacity(feeds.len());
+        for (feed_idx, &(items, order)) in feeds.iter().enumerate() {
+            let first = match order {
+                Some(indices) => &items[indices[0]],
+                None => &items[0],
+            };
+            initial.push(TopKCursor {
+                published: first.published,
+                feed_idx,
+                pos: 0,
+            });
+        }
+        let mut heap = BinaryHeap::from(initial);
+
+        let mut out = Vec::with_capacity(limit.min(total_items));
+        while let Some(top) = heap.pop() {
+            let (items, order) = feeds[top.feed_idx];
+            let item = match order {
+                Some(indices) => &items[indices[top.pos]],
+                None => &items[top.pos],
+            };
+            out.push(item.clone());
+            if out.len() >= limit {
+                break;
+            }
+            let next_pos = top.pos + 1;
+            let len = order.map_or(items.len(), <[usize]>::len);
+            if next_pos < len {
+                let next_item = match order {
+                    Some(indices) => &items[indices[next_pos]],
+                    None => &items[next_pos],
+                };
+                if next_item.published >= cutoff {
+                    heap.push(TopKCursor {
+                        published: next_item.published,
+                        feed_idx: top.feed_idx,
+                        pos: next_pos,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    fn take_feed_top_k(
+        items: &[FeedItem],
+        order: Option<&[usize]>,
+        limit: usize,
+        cutoff: Timestamp,
+    ) -> Vec<FeedItem> {
+        if limit == 0 || items.is_empty() {
+            return Vec::new();
+        }
+        match order {
+            Some(indices) => indices
+                .iter()
+                .map(|&idx| &items[idx])
+                .take_while(|it| it.published >= cutoff)
+                .take(limit)
+                .cloned()
+                .collect(),
+            None => items
+                .iter()
+                .take_while(|it| it.published >= cutoff)
+                .take(limit)
+                .cloned()
+                .collect(),
+        }
+    }
 }
 
 pub struct FeedManager {
@@ -146,7 +361,8 @@ impl FeedManager {
         http: Arc<dyn HttpClient>,
         flush_delay: Duration,
     ) -> Arc<Self> {
-        let (events, _) = broadcast::channel(256);
+        // Capacity 2048 accommodates 500+ feed refresh bursts without lagging/dropping events.
+        let (events, _) = broadcast::channel(2048);
         let mut mgr = Self {
             path,
             http,
@@ -246,6 +462,13 @@ impl FeedManager {
                 st.order.push(id.clone());
             }
             let epoch = st.allocate_epoch();
+            if !is_items_sorted_desc(&src.items) {
+                let mut indices: Vec<usize> = (0..src.items.len()).collect();
+                indices.sort_by_key(|&i| std::cmp::Reverse(src.items[i].published));
+                st.unsorted_indices.insert(id.clone(), indices);
+            } else {
+                st.unsorted_indices.remove(&id);
+            }
             st.sources.insert(id.clone(), src);
             st.source_epochs.insert(id, epoch);
         }
@@ -369,6 +592,7 @@ impl FeedManager {
             st.persisted_generation = st.persisted_generation.max(generation);
             let epoch = st.allocate_epoch();
             st.order.push(source_id.clone());
+            st.unsorted_indices.remove(&source_id);
             st.sources.insert(source_id.clone(), source.clone());
             st.source_epochs.insert(source_id.clone(), epoch);
         }
@@ -401,6 +625,7 @@ impl FeedManager {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.persisted_generation = st.persisted_generation.max(generation);
             st.sources.remove(source_id);
+            st.unsorted_indices.remove(source_id);
             st.provisional_feeds.remove(source_id);
             st.source_epochs.remove(source_id);
             st.order.retain(|id| id != source_id);
@@ -480,6 +705,34 @@ impl FeedManager {
         Ok(())
     }
 
+    /// Mark an article as read if it was still unread, scheduling a debounced flush only
+    /// on an actual transition, and report whether it fell inside the 48h visibility window.
+    pub fn mark_read_if_unread(
+        self: &Arc<Self>,
+        source_id: &str,
+        item_id: &str,
+        now: Timestamp,
+    ) -> Result<MarkReadOutcome, FeedError> {
+        let outcome = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let source = st
+                .sources
+                .get_mut(source_id)
+                .ok_or_else(|| FeedError::NotFound(source_id.to_string()))?;
+            let outcome = source
+                .mark_read_at(item_id, now)
+                .ok_or_else(|| FeedError::Generic(format!("Articolo non trovato: {item_id}")))?;
+            if outcome != MarkReadOutcome::AlreadyRead {
+                st.dirty_generation += 1;
+            }
+            outcome
+        };
+        if outcome != MarkReadOutcome::AlreadyRead {
+            self.schedule_flush();
+        }
+        Ok(outcome)
+    }
+
     pub fn get(&self, source_id: &str) -> Result<FeedSource, FeedError> {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.sources
@@ -491,6 +744,54 @@ impl FeedManager {
     pub fn get_all(&self) -> Vec<FeedSource> {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.ordered_snapshot()
+    }
+
+    /// Single-lock metadata snapshot of every source, sorted unique categories, and total
+    /// unread count with zero `FeedItem` clones.
+    pub fn get_source_summaries(&self, now: Timestamp) -> CatalogSummary {
+        let cutoff = age_cutoff(now);
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sources = Vec::with_capacity(st.order.len());
+        let mut cat_set: BTreeSet<&str> = BTreeSet::new();
+        let mut total_unread = 0usize;
+        for id in &st.order {
+            let Some(src) = st.sources.get(id) else {
+                continue;
+            };
+            let summary = st.summary_for(id, src, cutoff);
+            total_unread += summary.unread_count;
+            if !src.category.is_empty() {
+                cat_set.insert(src.category.as_str());
+            }
+            sources.push(summary);
+        }
+        let categories = cat_set.into_iter().map(str::to_string).collect();
+        CatalogSummary {
+            sources,
+            categories,
+            total_unread,
+        }
+    }
+
+    /// Lightweight metadata summary for a single source (zero `FeedItem` clones).
+    pub fn get_source_summary(
+        &self,
+        source_id: &str,
+        now: Timestamp,
+    ) -> Result<FeedSourceSummary, FeedError> {
+        let cutoff = age_cutoff(now);
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let src = st
+            .sources
+            .get(source_id)
+            .ok_or_else(|| FeedError::NotFound(source_id.to_string()))?;
+        Ok(st.summary_for(source_id, src, cutoff))
+    }
+
+    /// Count enabled sources without cloning any source or item.
+    pub fn enabled_source_count(&self) -> usize {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.sources.values().filter(|s| s.enabled).count()
     }
 
     pub fn get_categories(&self) -> Vec<String> {
@@ -508,10 +809,9 @@ impl FeedManager {
         let cutoff = age_cutoff(now);
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.sources
-            .values()
-            .flat_map(|s| s.items.iter())
-            .filter(|it| !it.read && it.published >= cutoff)
-            .count()
+            .iter()
+            .map(|(id, src)| st.unread_count_for(id, src, cutoff))
+            .sum()
     }
 
     pub fn get_items_for_feed(
@@ -521,21 +821,15 @@ impl FeedManager {
         now: Timestamp,
     ) -> Result<Vec<FeedItem>, FeedError> {
         let cutoff = age_cutoff(now);
-        let mut items: Vec<FeedItem> = {
-            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let src = st
-                .sources
-                .get(source_id)
-                .ok_or_else(|| FeedError::NotFound(source_id.to_string()))?;
-            src.items
-                .iter()
-                .filter(|it| it.published >= cutoff)
-                .cloned()
-                .collect()
-        };
-        items.sort_by_key(|a| std::cmp::Reverse(a.published));
-        items.truncate(limit);
-        Ok(items)
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let src = st
+            .sources
+            .get(source_id)
+            .ok_or_else(|| FeedError::NotFound(source_id.to_string()))?;
+        let order = st.unsorted_indices.get(source_id).map(Vec::as_slice);
+        Ok(CatalogState::take_feed_top_k(
+            &src.items, order, limit, cutoff,
+        ))
     }
 
     pub fn get_items_by_category(
@@ -545,52 +839,30 @@ impl FeedManager {
         now: Timestamp,
     ) -> Vec<FeedItem> {
         let cutoff = age_cutoff(now);
-        let mut items: Vec<FeedItem> = {
-            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.sources
-                .values()
-                .filter(|s| s.category == category)
-                .flat_map(|s| s.items.iter())
-                .filter(|it| it.published >= cutoff)
-                .cloned()
-                .collect()
-        };
-        items.sort_by_key(|a| std::cmp::Reverse(a.published));
-        items.truncate(limit);
-        items
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.collect_top_k(Some(category), limit, cutoff)
     }
 
     pub fn get_all_items(&self, limit: usize, now: Timestamp) -> Vec<FeedItem> {
         let cutoff = age_cutoff(now);
-        let mut items: Vec<FeedItem> = {
-            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.sources
-                .values()
-                .flat_map(|s| s.items.iter())
-                .filter(|it| it.published >= cutoff)
-                .cloned()
-                .collect()
-        };
-        items.sort_by_key(|a| std::cmp::Reverse(a.published));
-        items.truncate(limit);
-        items
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.collect_top_k(None, limit, cutoff)
     }
 
     async fn fetch_effective_url(
         &self,
-        source: &mut FeedSource,
+        target: &mut SourceFetchTarget,
         url: &str,
         cancel: &CancellationToken,
         now: Timestamp,
     ) -> Result<FeedFetchResult, FeedError> {
-        let sid = source.id();
         match fetch_and_parse_resolved(
             self.http.as_ref(),
             url,
-            &sid,
+            &target.id,
             None,
-            &source.http_etag,
-            &source.http_last_modified,
+            &target.http_etag,
+            &target.http_last_modified,
             cancel.clone(),
             now,
         )
@@ -599,21 +871,21 @@ impl FeedManager {
             Ok(res) => Ok(res),
             Err(FeedError::Cancelled) => Err(FeedError::Cancelled),
             Err(err) => {
-                if (source.http_etag.is_empty() && source.http_last_modified.is_empty())
+                if (target.http_etag.is_empty() && target.http_last_modified.is_empty())
                     || err.is_transient()
                 {
                     return Err(err);
                 }
                 info!("Richiesta condizionale fallita per {url}; riprovo senza validator");
-                source.http_etag.clear();
-                source.http_last_modified.clear();
+                target.http_etag.clear();
+                target.http_last_modified.clear();
                 if cancel.is_cancelled() {
                     return Err(FeedError::Cancelled);
                 }
                 fetch_and_parse_resolved(
                     self.http.as_ref(),
                     url,
-                    &sid,
+                    &target.id,
                     None,
                     "",
                     "",
@@ -629,13 +901,13 @@ impl FeedManager {
     /// provisional feed: the time to look for the main one again.
     async fn fetch_source(
         &self,
-        source: &mut FeedSource,
+        target: &mut SourceFetchTarget,
         provisional: Option<&ProvisionalFeed>,
         cancel: &CancellationToken,
         now: Timestamp,
     ) -> Result<(FeedFetchResult, Option<Timestamp>), FeedError> {
         if let Some(feed) = provisional {
-            debug!("Uso feed provvisorio per {}: {}", source.url, feed.url);
+            debug!("Uso feed provvisorio per {}: {}", target.url, feed.url);
             let request = FeedRequest {
                 url: &feed.url,
                 timeout_secs: FeedDefaults::REQUEST_TIMEOUT_SECONDS,
@@ -643,14 +915,8 @@ impl FeedManager {
                 last_modified: &feed.last_modified,
                 max_bytes: FeedDefaults::MAX_FEED_BYTES,
             };
-            match fetch_feed_only(
-                self.http.as_ref(),
-                request,
-                &source.id(),
-                cancel.clone(),
-                now,
-            )
-            .await
+            match fetch_feed_only(self.http.as_ref(), request, &target.id, cancel.clone(), now)
+                .await
             {
                 Ok(res) => return Ok((res, Some(feed.retry_at))),
                 Err(FeedError::Cancelled) => return Err(FeedError::Cancelled),
@@ -658,26 +924,26 @@ impl FeedManager {
                 Err(err) if err.status_code() == Some(429) => return Err(err),
                 Err(err) => info!(
                     "Feed provvisorio non più valido per {} ({err}); rifaccio discovery",
-                    source.url
+                    target.url
                 ),
             }
         }
-        let result = self.fetch_main_source(source, cancel, now).await?;
+        let result = self.fetch_main_source(target, cancel, now).await?;
         let retry_at = result.provisional.then(|| now + PROVISIONAL_FEED_LIFETIME);
         Ok((result, retry_at))
     }
 
     async fn fetch_main_source(
         &self,
-        source: &mut FeedSource,
+        target: &mut SourceFetchTarget,
         cancel: &CancellationToken,
         now: Timestamp,
     ) -> Result<FeedFetchResult, FeedError> {
-        let cached_url = source.resolved_feed_url.trim().to_string();
+        let cached_url = target.resolved_feed_url.trim().to_string();
         if !cached_url.is_empty() {
-            debug!("Uso feed cached per {}: {cached_url}", source.url);
+            debug!("Uso feed cached per {}: {cached_url}", target.url);
             match self
-                .fetch_effective_url(source, &cached_url, cancel, now)
+                .fetch_effective_url(target, &cached_url, cancel, now)
                 .await
             {
                 Ok(res) => return Ok(res),
@@ -688,37 +954,60 @@ impl FeedManager {
                     }
                     info!(
                         "Feed cached non più valido per {} ({err}); rifaccio discovery",
-                        source.url
+                        target.url
                     );
-                    source.resolved_feed_url.clear();
-                    source.http_etag.clear();
-                    source.http_last_modified.clear();
+                    target.resolved_feed_url.clear();
+                    target.http_etag.clear();
+                    target.http_last_modified.clear();
                 }
             }
         }
         if cancel.is_cancelled() {
             return Err(FeedError::Cancelled);
         }
-        let original_url = source.url.clone();
-        self.fetch_effective_url(source, &original_url, cancel, now)
+        let original_url = target.url.clone();
+        self.fetch_effective_url(target, &original_url, cancel, now)
             .await
     }
 
-    fn store_fetch_metadata(source: &mut FeedSource, result: &FeedFetchResult, provisional: bool) {
+    /// Update cached feed URL & HTTP validators in place, returning `true` if any value changed.
+    fn store_fetch_metadata(
+        source: &mut FeedSource,
+        result: &FeedFetchResult,
+        provisional: bool,
+    ) -> bool {
         if provisional {
+            let changed = !source.resolved_feed_url.is_empty()
+                || !source.http_etag.is_empty()
+                || !source.http_last_modified.is_empty();
             source.resolved_feed_url.clear();
             source.http_etag.clear();
             source.http_last_modified.clear();
-            return;
+            return changed;
         }
-        source.resolved_feed_url =
-            if !result.resolved_url.is_empty() && result.resolved_url != source.url {
-                result.resolved_url.clone()
-            } else {
-                String::new()
-            };
-        source.http_etag = result.etag.clone();
-        source.http_last_modified = result.last_modified.clone();
+        let next_resolved = if !result.resolved_url.is_empty() && result.resolved_url != source.url
+        {
+            result.resolved_url.as_str()
+        } else {
+            ""
+        };
+        let mut changed = false;
+        if source.resolved_feed_url != next_resolved {
+            source.resolved_feed_url.clear();
+            source.resolved_feed_url.push_str(next_resolved);
+            changed = true;
+        }
+        if source.http_etag != result.etag {
+            source.http_etag.clear();
+            source.http_etag.push_str(&result.etag);
+            changed = true;
+        }
+        if source.http_last_modified != result.last_modified {
+            source.http_last_modified.clear();
+            source.http_last_modified.push_str(&result.last_modified);
+            changed = true;
+        }
+        changed
     }
 
     /// Look for the main feed at the next refresh, without waiting for the
@@ -746,13 +1035,19 @@ impl FeedManager {
         if cancel.is_cancelled() {
             return Err(FeedError::Cancelled);
         }
-        let (mut source, epoch, in_use) = {
+        let (mut target, epoch, in_use) = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let src = st
                 .sources
                 .get(source_id)
-                .cloned()
                 .ok_or_else(|| FeedError::NotFound(source_id.to_string()))?;
+            let target = SourceFetchTarget {
+                id: source_id.to_string(),
+                url: src.url.clone(),
+                resolved_feed_url: src.resolved_feed_url.clone(),
+                http_etag: src.http_etag.clone(),
+                http_last_modified: src.http_last_modified.clone(),
+            };
             let ep = st.source_epochs.get(source_id).copied().unwrap_or(0);
             let in_use = st
                 .provisional_feeds
@@ -762,21 +1057,21 @@ impl FeedManager {
                     now < feed.retry_at && feed.retry_at <= now + PROVISIONAL_FEED_LIFETIME
                 })
                 .cloned();
-            (src, ep, in_use)
+            (target, ep, in_use)
         };
 
         self.emit(FeedEvent::FeedRefreshStarted {
             source_id: source_id.to_string(),
-            url: source.url.clone(),
+            url: target.url.clone(),
         });
 
         let fetched = self
-            .fetch_source(&mut source, in_use.as_ref(), &cancel, now)
+            .fetch_source(&mut target, in_use.as_ref(), &cancel, now)
             .await;
-        let (result, retry_at) = match fetched {
+        let (mut result, retry_at) = match fetched {
             Ok(fetched) => fetched,
             Err(FeedError::Cancelled) => {
-                return Err(self.refresh_cancelled(source_id, &source.url));
+                return Err(self.refresh_cancelled(source_id, &target.url));
             }
             Err(err) => {
                 let stale = {
@@ -796,19 +1091,19 @@ impl FeedManager {
                     }
                 };
                 if stale {
-                    return Err(self.refresh_cancelled(source_id, &source.url));
+                    return Err(self.refresh_cancelled(source_id, &target.url));
                 }
                 self.emit(FeedEvent::FeedRefreshFailed {
                     source_id: source_id.to_string(),
                     error: err.to_string(),
                 });
-                error!("Refresh fallito per {}: {err}", source.url);
+                error!("Refresh fallito per {}: {err}", target.url);
                 return Err(err);
             }
         };
 
         if cancel.is_cancelled() {
-            return Err(self.refresh_cancelled(source_id, &source.url));
+            return Err(self.refresh_cancelled(source_id, &target.url));
         }
 
         let visible_items = if result.not_modified {
@@ -819,11 +1114,9 @@ impl FeedManager {
                 let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.max_items_per_feed
             };
-            let mut filtered: Vec<FeedItem> = result
-                .items
-                .iter()
+            let mut filtered: Vec<FeedItem> = std::mem::take(&mut result.items)
+                .into_iter()
                 .filter(|it| it.published >= cutoff)
-                .cloned()
                 .collect();
             filtered.sort_by_key(|a| std::cmp::Reverse(a.published));
             filtered.truncate(limit);
@@ -843,31 +1136,32 @@ impl FeedManager {
                 None
             } else if let Some(current) = st.sources.get_mut(source_id) {
                 let first_fetch = current.last_updated.is_none();
-                let (brand_new, changed) = if result.not_modified {
-                    let prev_meta = (
-                        current.resolved_feed_url.clone(),
-                        current.http_etag.clone(),
-                        current.http_last_modified.clone(),
-                    );
-                    Self::store_fetch_metadata(current, &result, provisional.is_some());
+                let (new_count, changed) = if result.not_modified {
+                    let meta_changed =
+                        Self::store_fetch_metadata(current, &result, provisional.is_some());
                     current.last_updated = Some(now);
                     current.last_error.clear();
-                    let meta_changed = prev_meta
-                        != (
-                            current.resolved_feed_url.clone(),
-                            current.http_etag.clone(),
-                            current.http_last_modified.clone(),
-                        );
-                    (Vec::new(), meta_changed)
+                    (0, meta_changed)
                 } else {
                     if current.title.is_empty() || current.title == current.url {
                         current.title = result.title.clone();
                     }
                     Self::store_fetch_metadata(current, &result, provisional.is_some());
-                    let bn = current.replace_items(visible_items.unwrap_or_default(), now);
-                    (bn, true)
+                    let count =
+                        current.replace_items_counting(visible_items.unwrap_or_default(), now);
+                    (count, true)
                 };
-                let committed_source = current.clone();
+                let summary = CommitSummary {
+                    url: current.url.clone(),
+                    title: current.title.clone(),
+                    total_count: current.items.len(),
+                    new_count,
+                    first_fetch,
+                };
+                if !result.not_modified {
+                    // `replace_items_counting` guarantees descending `published` order.
+                    st.unsorted_indices.remove(source_id);
+                }
                 match provisional {
                     Some(feed) => {
                         st.provisional_feeds.insert(source_id.to_string(), feed);
@@ -879,47 +1173,47 @@ impl FeedManager {
                 if changed {
                     st.dirty_generation += 1;
                 }
-                Some((committed_source, brand_new, first_fetch))
+                Some(summary)
             } else {
                 None
             }
         };
 
-        let Some((committed_source, brand_new, first_fetch)) = commit else {
-            return Err(self.refresh_cancelled(source_id, &source.url));
+        let Some(summary) = commit else {
+            return Err(self.refresh_cancelled(source_id, &target.url));
         };
 
         self.schedule_flush();
 
-        let new_count = brand_new.len();
+        let new_count = summary.new_count;
         self.emit(FeedEvent::FeedRefreshCompleted {
             source_id: source_id.to_string(),
-            url: committed_source.url.clone(),
-            title: committed_source.title.clone(),
+            url: summary.url.clone(),
+            title: summary.title.clone(),
             new_count,
-            total_count: committed_source.items.len(),
+            total_count: summary.total_count,
             not_modified: result.not_modified,
         });
 
-        if !brand_new.is_empty() && !first_fetch {
+        if new_count > 0 && !summary.first_fetch {
             self.emit(FeedEvent::NewItemsAvailable {
                 source_id: source_id.to_string(),
-                source_title: if committed_source.title.is_empty() {
-                    committed_source.url.clone()
+                source_title: if summary.title.is_empty() {
+                    summary.url.clone()
                 } else {
-                    committed_source.title.clone()
+                    summary.title.clone()
                 },
                 count: new_count,
             });
         }
 
         if result.not_modified {
-            info!("Feed {} non modificato (HTTP 304)", committed_source.url);
+            info!("Feed {} non modificato (HTTP 304)", summary.url);
             Ok(0)
         } else {
             info!(
                 "Feed {} aggiornato: {} nuovi articoli",
-                committed_source.url, new_count
+                summary.url, new_count
             );
             Ok(new_count)
         }
@@ -935,14 +1229,17 @@ impl FeedManager {
     where
         F: FnMut(&str, usize, usize),
     {
-        let sources: Vec<FeedSource> = {
+        let targets: Vec<(String, String)> = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.ordered_snapshot()
-                .into_iter()
-                .filter(|s| s.enabled)
+            st.order
+                .iter()
+                .filter_map(|id| {
+                    let s = st.sources.get(id)?;
+                    s.enabled.then(|| (id.clone(), s.url.clone()))
+                })
                 .collect()
         };
-        let total = sources.len();
+        let total = targets.len();
         if total == 0 {
             return RefreshAllReport {
                 success: 0,
@@ -960,12 +1257,10 @@ impl FeedManager {
         let sem = Arc::new(Semaphore::new(FeedDefaults::REFRESH_MAX_WORKERS.min(total)));
         let mut join_set = JoinSet::new();
 
-        for source in sources {
+        for (sid, url) in targets {
             let mgr = Arc::clone(self);
             let permit_sem = Arc::clone(&sem);
             let token = cancel.clone();
-            let sid = source.id();
-            let url = source.url.clone();
             join_set.spawn(async move {
                 if token.is_cancelled() {
                     return (sid, url, Err(FeedError::Cancelled));
