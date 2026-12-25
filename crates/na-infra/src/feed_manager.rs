@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::feed_fetcher::{FeedFetchResult, fetch_and_parse_resolved, fetch_feed_only};
-use crate::http::{FeedRequest, HttpClient};
+use crate::http::{FeedRequest, HttpClient, host_key};
 use crate::paths::back_up_damaged_file;
 
 #[derive(Debug, Clone)]
@@ -146,7 +146,7 @@ impl FeedManager {
         http: Arc<dyn HttpClient>,
         flush_delay: Duration,
     ) -> Arc<Self> {
-        let (events, _) = broadcast::channel(256);
+        let (events, _) = broadcast::channel(1024);
         let mut mgr = Self {
             path,
             http,
@@ -600,7 +600,7 @@ impl FeedManager {
             Err(FeedError::Cancelled) => Err(FeedError::Cancelled),
             Err(err) => {
                 if (source.http_etag.is_empty() && source.http_last_modified.is_empty())
-                    || err.is_transient()
+                    || !err.should_retry_without_validators()
                 {
                     return Err(err);
                 }
@@ -610,13 +610,16 @@ impl FeedManager {
                 if cancel.is_cancelled() {
                     return Err(FeedError::Cancelled);
                 }
-                fetch_and_parse_resolved(
+                fetch_feed_only(
                     self.http.as_ref(),
-                    url,
+                    FeedRequest {
+                        url,
+                        timeout_secs: FeedDefaults::REQUEST_TIMEOUT_SECONDS,
+                        etag: "",
+                        last_modified: "",
+                        max_bytes: FeedDefaults::MAX_FEED_BYTES,
+                    },
                     &sid,
-                    None,
-                    "",
-                    "",
                     cancel.clone(),
                     now,
                 )
@@ -925,8 +928,9 @@ impl FeedManager {
         }
     }
 
-    /// Refresh all enabled sources concurrently (bounded to `REFRESH_MAX_WORKERS = 4`),
-    /// suppressing per-feed debounced writes and performing one single flush at the end.
+    /// Refresh all enabled sources concurrently (bounded to `REFRESH_MAX_WORKERS`
+    /// globally and `MAX_CONCURRENT_PER_HOST` per host), suppressing per-feed
+    /// debounced writes and performing one single flush at the end.
     pub async fn refresh_all<F>(
         self: &Arc<Self>,
         mut progress_cb: F,
@@ -935,11 +939,26 @@ impl FeedManager {
     where
         F: FnMut(&str, usize, usize),
     {
-        let sources: Vec<FeedSource> = {
+        let sources: Vec<(FeedSource, String)> = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.ordered_snapshot()
                 .into_iter()
                 .filter(|s| s.enabled)
+                .map(|s| {
+                    let sid = s.id();
+                    let effective_url = st
+                        .provisional_feeds
+                        .get(&sid)
+                        .map(|p| p.url.as_str())
+                        .filter(|u| !u.trim().is_empty())
+                        .or_else(|| {
+                            let r = s.resolved_feed_url.trim();
+                            (!r.is_empty()).then_some(r)
+                        })
+                        .unwrap_or(s.url.as_str());
+                    let host = host_key(effective_url);
+                    (s, host)
+                })
                 .collect()
         };
         let total = sources.len();
@@ -957,12 +976,18 @@ impl FeedManager {
             st.batch_depth += 1;
         }
 
-        let sem = Arc::new(Semaphore::new(FeedDefaults::REFRESH_MAX_WORKERS.min(total)));
+        let global_sem = Arc::new(Semaphore::new(FeedDefaults::REFRESH_MAX_WORKERS.min(total)));
+        let mut host_sems: HashMap<String, Arc<Semaphore>> = HashMap::new();
         let mut join_set = JoinSet::new();
 
-        for source in sources {
+        for (source, host) in sources {
             let mgr = Arc::clone(self);
-            let permit_sem = Arc::clone(&sem);
+            // Acquire per-host permit BEFORE global permit so a burst on one slow
+            // host can never hold global slots idle and starve other hosts.
+            let host_sem = Arc::clone(host_sems.entry(host).or_insert_with(|| {
+                Arc::new(Semaphore::new(FeedDefaults::MAX_CONCURRENT_PER_HOST))
+            }));
+            let permit_sem = Arc::clone(&global_sem);
             let token = cancel.clone();
             let sid = source.id();
             let url = source.url.clone();
@@ -970,8 +995,21 @@ impl FeedManager {
                 if token.is_cancelled() {
                     return (sid, url, Err(FeedError::Cancelled));
                 }
-                let Ok(_permit) = permit_sem.acquire_owned().await else {
-                    return (sid, url, Err(FeedError::Cancelled));
+                let _host_permit = tokio::select! {
+                    biased;
+                    _ = token.cancelled() => return (sid, url, Err(FeedError::Cancelled)),
+                    res = host_sem.acquire_owned() => match res {
+                        Ok(p) => p,
+                        Err(_) => return (sid, url, Err(FeedError::Cancelled)),
+                    },
+                };
+                let _global_permit = tokio::select! {
+                    biased;
+                    _ = token.cancelled() => return (sid, url, Err(FeedError::Cancelled)),
+                    res = permit_sem.acquire_owned() => match res {
+                        Ok(p) => p,
+                        Err(_) => return (sid, url, Err(FeedError::Cancelled)),
+                    },
                 };
                 let res = mgr.refresh(&sid, token).await;
                 (sid, url, res)

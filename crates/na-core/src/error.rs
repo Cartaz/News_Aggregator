@@ -97,4 +97,66 @@ impl FeedError {
                 }
         )
     }
+
+    /// True when stripping conditional request validators (`If-None-Match` /
+    /// `If-Modified-Since`) and retrying the exact URL once may recover.
+    ///
+    /// Auth/WAF/missing/server errors (403, 404, 410, 429, 5xx) and transport
+    /// failures are never caused by validators and must not trigger retries.
+    pub fn should_retry_without_validators(&self) -> bool {
+        match self {
+            Self::Fetch {
+                status_code: Some(304 | 400 | 412),
+                ..
+            } => true,
+            Self::Fetch {
+                status_code: Some(200),
+                cause,
+                ..
+            } => cause == "risposta vuota",
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FeedError;
+
+    #[test]
+    fn validator_retry_policy_only_allows_validator_specific_failures() {
+        assert!(
+            FeedError::fetch("https://a", "HTTP 412", Some(412)).should_retry_without_validators()
+        );
+        assert!(
+            FeedError::fetch("https://a", "HTTP 400", Some(400)).should_retry_without_validators()
+        );
+        assert!(
+            FeedError::fetch("https://a", "HTTP 304", Some(304)).should_retry_without_validators()
+        );
+        assert!(
+            FeedError::fetch("https://a", "risposta vuota", Some(200))
+                .should_retry_without_validators()
+        );
+
+        assert!(
+            !FeedError::fetch("https://a", "HTTP 403", Some(403)).should_retry_without_validators()
+        );
+        assert!(
+            !FeedError::fetch("https://a", "HTTP 404", Some(404)).should_retry_without_validators()
+        );
+        assert!(
+            !FeedError::fetch("https://a", "HTTP 410", Some(410)).should_retry_without_validators()
+        );
+        assert!(
+            !FeedError::fetch("https://a", "HTTP 503", Some(503)).should_retry_without_validators()
+        );
+        assert!(
+            !FeedError::fetch("https://a", "Cloudflare JS challenge", Some(200))
+                .should_retry_without_validators()
+        );
+        assert!(!FeedError::fetch("https://a", "timeout", None).should_retry_without_validators());
+        assert!(!FeedError::parse("https://a", "bad xml").should_retry_without_validators());
+        assert!(!FeedError::Cancelled.should_retry_without_validators());
+    }
 }

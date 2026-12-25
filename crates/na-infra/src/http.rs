@@ -1,9 +1,11 @@
 //! Pooled async HTTP transport with conditional caching, bounded streaming,
 //! instant CancellationToken abort, and lazy tier-2 WAF fallback.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -39,6 +41,65 @@ pub struct FeedRequest<'a> {
     pub max_bytes: usize,
 }
 
+/// Normalized `host[:port]` key for per-host politeness and fallback tracking.
+/// Omits default scheme ports (80/443) so `http://example.com` and
+/// `https://example.com:443` share a host bucket while distinct local ports
+/// remain independent.
+pub(crate) fn host_key(raw_url: &str) -> String {
+    let Ok(parsed) = url::Url::parse(raw_url) else {
+        return raw_url.to_ascii_lowercase();
+    };
+    let Some(host) = parsed.host_str() else {
+        return raw_url.to_ascii_lowercase();
+    };
+    let host_lower = host.to_ascii_lowercase();
+    match parsed.port() {
+        Some(port) => format!("{host_lower}:{port}"),
+        None => host_lower,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostFallbackState {
+    Untried,
+    Allowed,
+    Blocked,
+}
+
+/// Per-discovery-attempt guard that stops redundant `curl` subprocess spawns
+/// against a host that already stayed blocked under tier-2 fallback.
+#[derive(Default)]
+pub struct DiscoveryFallbackGuard {
+    hosts: Mutex<HashMap<String, Arc<tokio::sync::Mutex<HostFallbackState>>>>,
+}
+
+impl DiscoveryFallbackGuard {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn host_lock(&self, host: &str) -> Arc<tokio::sync::Mutex<HostFallbackState>> {
+        let mut map = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            map.entry(host.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(HostFallbackState::Untried))),
+        )
+    }
+
+    pub(crate) fn is_host_blocked(&self, url: &str) -> bool {
+        let host = host_key(url);
+        let lock = {
+            let map = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(&host).cloned()
+        };
+        let Some(lock) = lock else {
+            return false;
+        };
+        lock.try_lock()
+            .is_ok_and(|state| *state == HostFallbackState::Blocked)
+    }
+}
+
 /// Abstract HTTP transport so `feed_fetcher` and `site_icon_service` are
 /// 100% deterministically testable without real network I/O.
 pub trait HttpClient: Send + Sync {
@@ -47,6 +108,18 @@ pub trait HttpClient: Send + Sync {
         req: FeedRequest<'a>,
         cancel: CancellationToken,
     ) -> BoxFuture<'a, Result<HttpFetchResult, FeedError>>;
+
+    /// Like [`HttpClient::fetch_feed`], but coordinates tier-2 `curl` fallback
+    /// attempts across a multi-candidate discovery run via `guard`.
+    fn fetch_feed_guarded<'a>(
+        &'a self,
+        req: FeedRequest<'a>,
+        guard: &'a DiscoveryFallbackGuard,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<HttpFetchResult, FeedError>> {
+        let _ = guard;
+        self.fetch_feed(req, cancel)
+    }
 
     fn fetch_resource<'a>(
         &'a self,
@@ -83,11 +156,66 @@ impl ReqwestHttpClient {
 
     fn builder() -> reqwest::ClientBuilder {
         reqwest::Client::builder()
-            .pool_max_idle_per_host(4)
+            .pool_max_idle_per_host(8)
             .pool_idle_timeout(Duration::from_secs(30))
             .connect_timeout(Duration::from_secs(8))
             .redirect(reqwest::redirect::Policy::limited(10))
             .user_agent(FeedDefaults::USER_AGENT)
+    }
+
+    async fn fetch_with_guarded_curl_fallback(
+        &self,
+        req: &FeedRequest<'_>,
+        blocked: FeedError,
+        guard: &DiscoveryFallbackGuard,
+        cancel: &CancellationToken,
+    ) -> Result<HttpFetchResult, FeedError> {
+        if cancel.is_cancelled() {
+            return Err(FeedError::Cancelled);
+        }
+
+        let host = host_key(req.url);
+        let host_lock = guard.host_lock(&host);
+        let mut state = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(FeedError::Cancelled),
+            locked = host_lock.lock() => locked,
+        };
+
+        match *state {
+            HostFallbackState::Blocked => {
+                debug!(
+                    "Skip fallback curl per {} (host {host} già bloccato)",
+                    req.url
+                );
+                Err(blocked)
+            }
+            HostFallbackState::Allowed => {
+                drop(state);
+                self.fetch_with_curl_fallback(req, blocked, cancel).await
+            }
+            HostFallbackState::Untried => {
+                let result = self.fetch_with_curl_fallback(req, blocked, cancel).await;
+                match &result {
+                    Ok(_) => *state = HostFallbackState::Allowed,
+                    Err(FeedError::Cancelled) => {}
+                    Err(err) => {
+                        if matches!(
+                            err,
+                            FeedError::Fetch {
+                                status_code: None | Some(200 | 403 | 503),
+                                ..
+                            }
+                        ) {
+                            *state = HostFallbackState::Blocked;
+                        } else {
+                            *state = HostFallbackState::Allowed;
+                        }
+                    }
+                }
+                result
+            }
+        }
     }
 
     async fn fetch_with_curl_fallback(
@@ -104,6 +232,9 @@ impl ReqwestHttpClient {
         let binary = detect_curl_fallback_binary().ok_or_else(|| blocked.clone())?;
         debug!("GET {} (tier-2 fallback: {binary})", req.url);
 
+        let max_time = req.timeout_secs.max(1);
+        let connect_timeout = max_time.min(8);
+
         let mut cmd = Command::new(binary);
         cmd.kill_on_drop(true)
             .stdin(Stdio::null())
@@ -117,8 +248,10 @@ impl ReqwestHttpClient {
             .arg("%{stderr}%{url_effective}")
             .arg("--location")
             .arg("--compressed")
+            .arg("--connect-timeout")
+            .arg(connect_timeout.to_string())
             .arg("--max-time")
-            .arg(req.timeout_secs.max(1).to_string())
+            .arg(max_time.to_string())
             .arg("--max-redirs")
             .arg("10")
             .arg("--include")
@@ -363,19 +496,30 @@ fn header_str(
 type ParsedCurlResponse<'a> = (u16, Vec<(String, String)>, &'a [u8]);
 
 fn detect_curl_fallback_binary() -> Option<&'static str> {
-    use std::os::unix::fs::PermissionsExt;
+    static CURL_FALLBACK_BINARY: OnceLock<Option<String>> = OnceLock::new();
+    CURL_FALLBACK_BINARY
+        .get_or_init(|| {
+            use std::os::unix::fs::PermissionsExt;
 
-    let path_var = std::env::var_os("PATH")?;
-    let dirs: Vec<std::path::PathBuf> = std::env::split_paths(&path_var).collect();
-    ["curl_chrome120", "curl-impersonate-chrome", "curl"]
-        .into_iter()
-        .find(|&candidate| {
-            dirs.iter().any(|dir| {
-                let full = dir.join(candidate);
-                full.is_file()
-                    && std::fs::metadata(&full).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
-            })
+            let path_var = std::env::var_os("PATH")?;
+            let dirs: Vec<std::path::PathBuf> = std::env::split_paths(&path_var).collect();
+            ["curl_chrome120", "curl-impersonate-chrome", "curl"]
+                .into_iter()
+                .find_map(|candidate| {
+                    dirs.iter().find_map(|dir| {
+                        let full = dir.join(candidate);
+                        (full.is_file()
+                            && std::fs::metadata(&full)
+                                .is_ok_and(|m| m.permissions().mode() & 0o111 != 0))
+                        .then(|| {
+                            full.to_str()
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| candidate.to_string())
+                        })
+                    })
+                })
         })
+        .as_deref()
 }
 
 fn parse_curl_http_response(raw: &[u8]) -> Option<ParsedCurlResponse<'_>> {
@@ -434,6 +578,24 @@ impl HttpClient for ReqwestHttpClient {
                 Err(PrimaryOutcome::Fatal(err)) => Err(err),
                 Err(PrimaryOutcome::WafBlocked(blocked)) => {
                     self.fetch_with_curl_fallback(&req, blocked, &cancel).await
+                }
+            }
+        })
+    }
+
+    fn fetch_feed_guarded<'a>(
+        &'a self,
+        req: FeedRequest<'a>,
+        guard: &'a DiscoveryFallbackGuard,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<HttpFetchResult, FeedError>> {
+        Box::pin(async move {
+            match self.fetch_primary_exact(&req, &cancel).await {
+                Ok(res) => Ok(res),
+                Err(PrimaryOutcome::Fatal(err)) => Err(err),
+                Err(PrimaryOutcome::WafBlocked(blocked)) => {
+                    self.fetch_with_guarded_curl_fallback(&req, blocked, guard, &cancel)
+                        .await
                 }
             }
         })
@@ -594,7 +756,7 @@ impl ReqwestHttpClient {
 
 #[cfg(test)]
 mod tests {
-    use super::effective_url;
+    use super::{effective_url, host_key};
 
     #[test]
     fn effective_url_ignores_other_text_on_stderr() {
@@ -604,5 +766,14 @@ mod tests {
         assert_eq!(effective_url(&noisy).as_deref(), Some(url));
         assert_eq!(effective_url("bash: warning"), None);
         assert_eq!(effective_url(""), None);
+    }
+
+    #[test]
+    fn host_key_normalizes_case_and_default_ports() {
+        assert_eq!(host_key("HTTPS://Example.COM:443/feed.xml"), "example.com");
+        assert_eq!(host_key("http://example.com:80/rss"), "example.com");
+        assert_eq!(host_key("http://127.0.0.1:40001/a"), "127.0.0.1:40001");
+        assert_eq!(host_key("http://127.0.0.1:40002/b"), "127.0.0.1:40002");
+        assert_eq!(host_key("http://[::1]:8080/feed"), "[::1]:8080");
     }
 }

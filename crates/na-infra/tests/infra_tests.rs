@@ -647,6 +647,139 @@ async fn feed_manager_refresh_all_pre_cancelled_does_zero_network() {
     assert!(mock.feed_calls().is_empty());
 }
 
+#[tokio::test]
+async fn refresh_all_enforces_per_host_concurrency_cap_without_starving_other_hosts() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let paths = AppPaths::in_root(dir.path());
+    let now = Timestamp::now();
+    let rss = rss_with_items("Feed", &[("Item", "https://example.com/1", now)]);
+
+    let slow_in_flight = Arc::new(AtomicUsize::new(0));
+    let slow_peak = Arc::new(AtomicUsize::new(0));
+    let global_in_flight = Arc::new(AtomicUsize::new(0));
+    let global_peak = Arc::new(AtomicUsize::new(0));
+
+    let s_cur = Arc::clone(&slow_in_flight);
+    let s_peak = Arc::clone(&slow_peak);
+    let g_cur = Arc::clone(&global_in_flight);
+    let g_peak = Arc::clone(&global_peak);
+
+    let mock = MockHttp::with_feed_handler(Box::new(move |req, _cancel| {
+        let url = req.url.to_string();
+        let body = rss.clone();
+        let sc = Arc::clone(&s_cur);
+        let sp = Arc::clone(&s_peak);
+        let gc = Arc::clone(&g_cur);
+        let gp = Arc::clone(&g_peak);
+        Box::pin(async move {
+            let g = gc.fetch_add(1, Ordering::SeqCst) + 1;
+            gp.fetch_max(g, Ordering::SeqCst);
+            let is_slow = url.contains("slow.example");
+            if is_slow {
+                let s = sc.fetch_add(1, Ordering::SeqCst) + 1;
+                sp.fetch_max(s, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                sc.fetch_sub(1, Ordering::SeqCst);
+            } else {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+            gc.fetch_sub(1, Ordering::SeqCst);
+            ok_http(body, &url, "", "")
+        })
+    }));
+
+    let mgr = FeedManager::new(paths.feeds_file.clone(), mock);
+    // Put 12 same-host feeds FIRST to prove they do not occupy global slots while waiting.
+    for i in 0..12 {
+        mgr.add(&format!("https://slow.example/{i}.xml"), "")
+            .unwrap();
+    }
+    for i in 0..12 {
+        mgr.add(&format!("https://fast-{i}.example/feed.xml"), "")
+            .unwrap();
+    }
+
+    let report = mgr
+        .refresh_all(|_, _, _| {}, CancellationToken::new())
+        .await;
+    assert_eq!(report.success, 24);
+    assert_eq!(report.failed, 0);
+    assert_eq!(
+        slow_peak.load(Ordering::SeqCst),
+        na_core::constants::FeedDefaults::MAX_CONCURRENT_PER_HOST,
+        "single host concurrency must stay capped at MAX_CONCURRENT_PER_HOST"
+    );
+    assert!(
+        global_peak.load(Ordering::SeqCst)
+            > na_core::constants::FeedDefaults::MAX_CONCURRENT_PER_HOST,
+        "distinct hosts must proceed concurrently without being starved by a single-host burst"
+    );
+}
+
+#[tokio::test]
+async fn refresh_all_blackholed_feeds_do_not_starve_healthy_hosts() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = AppPaths::in_root(dir.path());
+    let now = Timestamp::now();
+    let rss = rss_with_items("Healthy", &[("Item", "https://example.com/1", now)]);
+
+    let mock = MockHttp::with_feed_handler(Box::new(move |req, cancel| {
+        let url = req.url.to_string();
+        let body = rss.clone();
+        Box::pin(async move {
+            if url.contains("blackhole-") {
+                cancel.cancelled().await;
+                return Err(FeedError::Cancelled);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            ok_http(body, &url, "", "")
+        })
+    }));
+
+    let mgr = FeedManager::new(paths.feeds_file.clone(), mock);
+    for i in 0..8 {
+        mgr.add(&format!("https://blackhole-{i}.example/feed.xml"), "")
+            .unwrap();
+    }
+    for i in 0..16 {
+        mgr.add(&format!("https://healthy-{i}.example/feed.xml"), "")
+            .unwrap();
+    }
+
+    let mut rx = mgr.subscribe();
+    let cancel = CancellationToken::new();
+    let mgr_task = Arc::clone(&mgr);
+    let cancel_task = cancel.clone();
+    let handle = tokio::spawn(async move { mgr_task.refresh_all(|_, _, _| {}, cancel_task).await });
+
+    // All 16 healthy feeds must complete while all 8 blackholed feeds are still stuck.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let mut completed_healthy = 0usize;
+        while let Ok(ev) = rx.recv().await {
+            if matches!(ev, FeedEvent::FeedRefreshCompleted { .. }) {
+                completed_healthy += 1;
+                if completed_healthy == 16 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(completed_healthy, 16);
+    })
+    .await
+    .expect("healthy hosts must finish without waiting for blackholed hosts");
+
+    cancel.cancel();
+    let report = tokio::time::timeout(Duration::from_secs(2), handle)
+        .await
+        .expect("cancelling blackholed feeds must return promptly")
+        .unwrap();
+    assert_eq!(report.success, 16);
+    assert_eq!(report.cancelled, 8);
+    assert_eq!(report.failed, 0);
+}
+
 // ---------------------------------------------------------------------------
 // 3. SiteIconService discovery, caching, and `.miss` TTL
 // ---------------------------------------------------------------------------
