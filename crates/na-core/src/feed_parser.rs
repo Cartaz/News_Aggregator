@@ -12,11 +12,40 @@ use crate::feed_date::parse_feed_date;
 use crate::models::FeedItem;
 
 /// Inline elements that do not separate words (`<b>H</b>ello` -> `Hello`).
-const INLINE_TAGS: &[&str] = &[
-    "a", "abbr", "b", "bdi", "bdo", "cite", "code", "del", "em", "font", "i", "ins", "kbd",
-    "label", "mark", "q", "s", "samp", "small", "span", "strong", "sub", "sup", "time", "tt", "u",
-    "var", "wbr",
-];
+#[inline]
+fn is_inline_tag(name: &[u8]) -> bool {
+    match name.len() {
+        1 => matches!(
+            name[0].to_ascii_lowercase(),
+            b'a' | b'b' | b'i' | b'q' | b's' | b'u'
+        ),
+        2 => name.eq_ignore_ascii_case(b"em") || name.eq_ignore_ascii_case(b"tt"),
+        3 => {
+            name.eq_ignore_ascii_case(b"bdi")
+                || name.eq_ignore_ascii_case(b"bdo")
+                || name.eq_ignore_ascii_case(b"del")
+                || name.eq_ignore_ascii_case(b"ins")
+                || name.eq_ignore_ascii_case(b"kbd")
+                || name.eq_ignore_ascii_case(b"sub")
+                || name.eq_ignore_ascii_case(b"sup")
+                || name.eq_ignore_ascii_case(b"var")
+                || name.eq_ignore_ascii_case(b"wbr")
+        }
+        4 => {
+            name.eq_ignore_ascii_case(b"abbr")
+                || name.eq_ignore_ascii_case(b"cite")
+                || name.eq_ignore_ascii_case(b"code")
+                || name.eq_ignore_ascii_case(b"font")
+                || name.eq_ignore_ascii_case(b"mark")
+                || name.eq_ignore_ascii_case(b"samp")
+                || name.eq_ignore_ascii_case(b"span")
+                || name.eq_ignore_ascii_case(b"time")
+        }
+        5 => name.eq_ignore_ascii_case(b"label") || name.eq_ignore_ascii_case(b"small"),
+        6 => name.eq_ignore_ascii_case(b"strong"),
+        _ => false,
+    }
+}
 
 /// Strip tags, comments, declarations and `<script>`/`<style>` bodies, and decode
 /// HTML entities into normalized plain text.
@@ -24,8 +53,233 @@ const INLINE_TAGS: &[&str] = &[
 /// Runs in linear time: every scan that reaches the end of the input disables
 /// itself, so malformed markup never triggers repeated rescans.
 pub fn strip_html(html_text: &str) -> String {
+    strip_html_core(html_text, None)
+}
+
+/// Single-pass bounded HTML stripper with exact `truncate(&strip_html(raw), max_length)`
+/// semantics. Stops scanning as soon as `max_length` visible characters (+1 lookahead
+/// for ellipsis decision) have been emitted.
+pub fn strip_html_truncated(html_text: &str, max_length: usize) -> String {
+    if max_length == 0 {
+        return String::new();
+    }
+    strip_html_core(html_text, Some(max_length))
+}
+
+struct CollapsedWriter {
+    out: String,
+    char_count: usize,
+    pending_space: bool,
+    has_non_ws: bool,
+    max_chars: Option<usize>,
+}
+
+impl CollapsedWriter {
+    fn new(capacity: usize, max_chars: Option<usize>) -> Self {
+        Self {
+            out: String::with_capacity(capacity),
+            char_count: 0,
+            pending_space: false,
+            has_non_ws: false,
+            max_chars,
+        }
+    }
+
+    #[inline]
+    fn push_separator(&mut self) {
+        if self.has_non_ws {
+            self.pending_space = true;
+        }
+    }
+
+    /// Append text with inline Unicode whitespace collapsing.
+    /// Returns `true` if `max_chars` was exceeded and truncation finished.
+    fn push_text(&mut self, s: &str) -> bool {
+        if s.is_empty() {
+            return false;
+        }
+        let bytes = s.as_bytes();
+        let mut idx = 0usize;
+        while idx < s.len() {
+            let b = bytes[idx];
+            if b < 0x80 {
+                if b.is_ascii_whitespace() {
+                    if self.has_non_ws {
+                        self.pending_space = true;
+                    }
+                    idx += 1;
+                    while idx < s.len() && bytes[idx].is_ascii_whitespace() {
+                        idx += 1;
+                    }
+                    continue;
+                }
+            } else {
+                let ch = s[idx..].chars().next().unwrap();
+                if ch.is_whitespace() {
+                    if self.has_non_ws {
+                        self.pending_space = true;
+                    }
+                    idx += ch.len_utf8();
+                    continue;
+                }
+            }
+
+            let word_start = idx;
+            if self.max_chars.is_none() {
+                while idx < s.len() {
+                    let b = bytes[idx];
+                    if b < 0x80 {
+                        if b.is_ascii_whitespace() {
+                            break;
+                        }
+                        idx += 1;
+                    } else {
+                        let ch = s[idx..].chars().next().unwrap();
+                        if ch.is_whitespace() {
+                            break;
+                        }
+                        idx += ch.len_utf8();
+                    }
+                }
+                if self.pending_space {
+                    self.out.push(' ');
+                    self.pending_space = false;
+                }
+                self.out.push_str(&s[word_start..idx]);
+                self.has_non_ws = true;
+                continue;
+            }
+
+            let mut word_chars = 0usize;
+            while idx < s.len() {
+                let b = bytes[idx];
+                if b < 0x80 {
+                    if b.is_ascii_whitespace() {
+                        break;
+                    }
+                    idx += 1;
+                    word_chars += 1;
+                } else {
+                    let ch = s[idx..].chars().next().unwrap();
+                    if ch.is_whitespace() {
+                        break;
+                    }
+                    idx += ch.len_utf8();
+                    word_chars += 1;
+                }
+            }
+
+            if self.push_word_bounded(&s[word_start..idx], word_chars) {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn push_word_bounded(&mut self, word: &str, word_chars: usize) -> bool {
+        let limit = self.max_chars.expect("bounded mode");
+
+        if self.pending_space {
+            if self.char_count == limit {
+                self.out.pop();
+                while self.out.ends_with(' ') {
+                    self.out.pop();
+                }
+                self.out.push('\u{2026}');
+                return true;
+            }
+            self.out.push(' ');
+            self.char_count += 1;
+            self.pending_space = false;
+        }
+
+        let remaining = limit - self.char_count;
+        if word_chars <= remaining {
+            self.out.push_str(word);
+            self.char_count += word_chars;
+            self.has_non_ws = true;
+            return false;
+        }
+
+        if remaining == 0 {
+            self.out.pop();
+        } else {
+            let take = remaining - 1;
+            if take > 0 {
+                let byte_end = word
+                    .char_indices()
+                    .nth(take)
+                    .map_or(word.len(), |(pos, _)| pos);
+                self.out.push_str(&word[..byte_end]);
+            }
+        }
+        while self.out.ends_with(' ') {
+            self.out.pop();
+        }
+        self.out.push('\u{2026}');
+        true
+    }
+}
+
+fn feed_decoded_text(writer: &mut CollapsedWriter, text: &str, decode_buf: &mut String) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    if writer.max_chars.is_none() || text.len() <= 2048 {
+        return if text.as_bytes().contains(&b'&') {
+            decode_buf.clear();
+            html_escape::decode_html_entities_to_string(text, decode_buf);
+            writer.push_text(decode_buf)
+        } else {
+            writer.push_text(text)
+        };
+    }
+
+    // Bounded mode on a huge plain-text span: decode in small safe chunks so we
+    // never allocate/decode megabytes just to emit `max_chars`.
+    let mut pos = 0usize;
+    while pos < text.len() {
+        let mut end = (pos + 1024).min(text.len());
+        while end < text.len() && !text.is_char_boundary(end) {
+            end += 1;
+        }
+        if end < text.len() {
+            let lookback = end.saturating_sub(40).max(pos);
+            if let Some(amp_rel) = text.as_bytes()[lookback..end]
+                .iter()
+                .rposition(|&b| b == b'&')
+            {
+                let amp = lookback + amp_rel;
+                if amp > pos && !text.as_bytes()[amp..end].contains(&b';') {
+                    end = amp;
+                }
+            }
+        }
+        let chunk = &text[pos..end];
+        let done = if chunk.as_bytes().contains(&b'&') {
+            decode_buf.clear();
+            html_escape::decode_html_entities_to_string(chunk, decode_buf);
+            writer.push_text(decode_buf)
+        } else {
+            writer.push_text(chunk)
+        };
+        if done {
+            return true;
+        }
+        pos = end;
+    }
+    false
+}
+
+fn strip_html_core(html_text: &str, max_chars: Option<usize>) -> String {
     let bytes = html_text.as_bytes();
-    let mut out = String::with_capacity(html_text.len().min(4096));
+    let cap = match max_chars {
+        Some(limit) => html_text.len().min(limit.saturating_add(64)),
+        None => html_text.len().min(4096),
+    };
+    let mut writer = CollapsedWriter::new(cap, max_chars);
+    let mut decode_buf = String::new();
     let mut text_start = 0usize;
     let mut i = 0usize;
     let mut honor_quotes = true;
@@ -48,27 +302,33 @@ pub fn strip_html(html_text: &str) -> String {
             MarkupEnd::Unterminated => break,
         };
 
-        out.push_str(&html_escape::decode_html_entities(
-            &html_text[text_start..start],
-        ));
-        let name = tag_name(&html_text[start..end]);
-        if !INLINE_TAGS.contains(&name.as_str()) {
-            out.push(' ');
+        if feed_decoded_text(&mut writer, &html_text[text_start..start], &mut decode_buf) {
+            return writer.out;
+        }
+
+        let name = tag_name_bytes(&bytes[start..end]);
+        if !is_inline_tag(name) {
+            writer.push_separator();
         }
         i = end;
-        for (slot, raw_tag) in ["script", "style"].into_iter().enumerate() {
-            if name == raw_tag && bytes[start + 1] != b'/' && has_raw_close[slot] {
-                match find_close_tag(bytes, end, raw_tag.as_bytes()) {
+        if bytes[start + 1] != b'/' {
+            if name.len() == 6 && name.eq_ignore_ascii_case(b"script") && has_raw_close[0] {
+                match find_close_tag(bytes, end, b"script") {
                     Some(close) => i = close,
-                    None => has_raw_close[slot] = false,
+                    None => has_raw_close[0] = false,
+                }
+            } else if name.len() == 5 && name.eq_ignore_ascii_case(b"style") && has_raw_close[1] {
+                match find_close_tag(bytes, end, b"style") {
+                    Some(close) => i = close,
+                    None => has_raw_close[1] = false,
                 }
             }
         }
         text_start = i;
     }
 
-    out.push_str(&html_escape::decode_html_entities(&html_text[text_start..]));
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+    let _ = feed_decoded_text(&mut writer, &html_text[text_start..], &mut decode_buf);
+    writer.out
 }
 
 enum MarkupEnd {
@@ -80,12 +340,13 @@ enum MarkupEnd {
 /// Find the byte index immediately after the `<...>` construct starting at `start`.
 fn markup_end(bytes: &[u8], start: usize, honor_quotes: bool) -> MarkupEnd {
     let rest = &bytes[start..];
-    for (open, close) in [(&b"<!--"[..], &b"-->"[..]), (b"<![CDATA[", b"]]>")] {
-        if rest.starts_with(open) {
-            let end = find_subslice(&rest[open.len()..], close)
-                .map_or(bytes.len(), |pos| start + open.len() + pos + close.len());
-            return MarkupEnd::At(end);
-        }
+    if rest.starts_with(b"<!--") {
+        let end = find_subslice(&rest[4..], b"-->").map_or(bytes.len(), |pos| start + 4 + pos + 3);
+        return MarkupEnd::At(end);
+    }
+    if rest.starts_with(b"<![CDATA[") {
+        let end = find_subslice(&rest[9..], b"]]>").map_or(bytes.len(), |pos| start + 9 + pos + 3);
+        return MarkupEnd::At(end);
     }
 
     // Tags, closing tags, declarations and PIs; anything else (`a < b`) is text.
@@ -111,37 +372,73 @@ fn markup_end(bytes: &[u8], start: usize, honor_quotes: bool) -> MarkupEnd {
     MarkupEnd::Unterminated
 }
 
-fn tag_name(markup: &str) -> String {
-    markup[1..]
-        .trim_start_matches('/')
-        .chars()
-        .take_while(char::is_ascii_alphanumeric)
-        .map(|c| c.to_ascii_lowercase())
-        .collect()
+#[inline]
+fn tag_name_bytes(markup: &[u8]) -> &[u8] {
+    let mut pos = 1usize;
+    while pos < markup.len() && markup[pos] == b'/' {
+        pos += 1;
+    }
+    let start = pos;
+    while pos < markup.len() && markup[pos].is_ascii_alphanumeric() {
+        pos += 1;
+    }
+    &markup[start..pos]
 }
 
-fn find_close_tag(bytes: &[u8], from: usize, name: &[u8]) -> Option<usize> {
-    bytes[from..]
-        .windows(name.len() + 2)
-        .position(|w| w.starts_with(b"</") && w[2..].eq_ignore_ascii_case(name))
-        .map(|pos| from + pos)
+fn find_close_tag(bytes: &[u8], mut from: usize, name: &[u8]) -> Option<usize> {
+    let need = name.len() + 2;
+    while from + need <= bytes.len() {
+        let rel = bytes[from..bytes.len() - need + 1]
+            .iter()
+            .position(|&b| b == b'<')?;
+        let pos = from + rel;
+        if bytes[pos + 1] == b'/' && bytes[pos + 2..pos + need].eq_ignore_ascii_case(name) {
+            return Some(pos);
+        }
+        from = pos + 1;
+    }
+    None
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
+    let n = needle.len();
+    if n == 0 {
+        return Some(0);
+    }
+    if haystack.len() < n {
+        return None;
+    }
+    let first = needle[0];
+    let mut from = 0;
+    let limit = haystack.len() - n;
+    while from <= limit {
+        let rel = haystack[from..=limit].iter().position(|&b| b == first)?;
+        let pos = from + rel;
+        if &haystack[pos..pos + n] == needle {
+            return Some(pos);
+        }
+        from = pos + 1;
+    }
+    None
 }
 
 /// Truncate text to at most `max_length` Unicode scalar values, appending `…` if truncated.
 pub fn truncate(text: &str, max_length: usize) -> String {
-    if text.chars().count() <= max_length {
-        return text.to_string();
-    }
     if max_length == 0 {
         return String::new();
     }
-    let prefix: String = text.chars().take(max_length - 1).collect();
-    let trimmed = prefix.trim_end();
-    format!("{trimmed}\u{2026}")
+    let mut indices = text.char_indices();
+    let Some((cut_byte, _)) = indices.nth(max_length - 1) else {
+        return text.to_string();
+    };
+    if indices.next().is_none() {
+        return text.to_string();
+    }
+    let trimmed = text[..cut_byte].trim_end();
+    let mut out = String::with_capacity(trimmed.len() + '\u{2026}'.len_utf8());
+    out.push_str(trimmed);
+    out.push('\u{2026}');
+    out
 }
 
 /// Decode potentially non-UTF-8 XML/feed bytes into UTF-8, normalizing any
@@ -312,32 +609,42 @@ fn contains_entries(xml: &[u8]) -> bool {
     false
 }
 
+#[inline]
+fn is_non_article_rel(rel: &str) -> bool {
+    rel.eq_ignore_ascii_case("self")
+        || rel.eq_ignore_ascii_case("edit")
+        || rel.eq_ignore_ascii_case("replies")
+        || rel.eq_ignore_ascii_case("enclosure")
+        || rel.eq_ignore_ascii_case("hub")
+        || rel.eq_ignore_ascii_case("next")
+        || rel.eq_ignore_ascii_case("previous")
+}
+
 /// Pick the article page among an entry's links (`rel` absent or `alternate` first),
 /// falling back to a URL-shaped GUID.
 fn article_link(links: &[feed_rs::model::Link], guid: &str, feed_url: &str) -> String {
     // A blank link resolves to the feed itself: it is not an article page.
-    let links: Vec<_> = links
-        .iter()
-        .filter(|l| !matches!(l.href.trim(), href if href.is_empty() || href == feed_url))
-        .collect();
-    let rel_of = |link: &feed_rs::model::Link| {
-        link.rel
-            .as_deref()
-            .unwrap_or("alternate")
-            .to_ascii_lowercase()
-    };
-    let preferred = links.iter().find(|l| rel_of(l) == "alternate").or_else(|| {
-        links.iter().find(|l| {
-            !matches!(
-                rel_of(l).as_str(),
-                "self" | "edit" | "replies" | "enclosure" | "hub" | "next" | "previous"
-            )
-        })
-    });
-    match preferred.map(|l| l.href.trim()) {
-        Some(href) => href.to_string(),
-        None if guid.starts_with("http://") || guid.starts_with("https://") => guid.to_string(),
-        None => String::new(),
+    let mut fallback: Option<&str> = None;
+    for link in links {
+        let href = link.href.trim();
+        if href.is_empty() || href == feed_url {
+            continue;
+        }
+        match link.rel.as_deref() {
+            None => return href.to_string(),
+            Some(rel) if rel.eq_ignore_ascii_case("alternate") => return href.to_string(),
+            Some(rel) if fallback.is_none() && !is_non_article_rel(rel) => {
+                fallback = Some(href);
+            }
+            _ => {}
+        }
+    }
+    if let Some(href) = fallback {
+        href.to_string()
+    } else if guid.starts_with("http://") || guid.starts_with("https://") {
+        guid.to_string()
+    } else {
+        String::new()
     }
 }
 
@@ -420,8 +727,12 @@ pub fn parse_feed_bytes(
             base.to_string()
         },
     );
-    let mut items = Vec::new();
-    let mut seen_ids = HashSet::new();
+    let cap = parsed
+        .entries
+        .len()
+        .min(FeedDefaults::MAX_SUPPORTED_ITEMS_PER_FEED);
+    let mut items = Vec::with_capacity(cap);
+    let mut seen_ids = HashSet::with_capacity(cap);
 
     for entry in parsed.entries {
         let title_raw = entry
@@ -435,8 +746,8 @@ pub fn parse_feed_bytes(
             title_raw
         };
 
-        let guid = entry.id.trim().to_string();
-        let link = article_link(&entry.links, &guid, &base);
+        let guid = entry.id.trim();
+        let link = article_link(&entry.links, guid, &base);
 
         let stable_dt = entry.published.or(entry.updated);
         if link.is_empty() && guid.is_empty() && stable_dt.is_none() {
@@ -454,11 +765,11 @@ pub fn parse_feed_bytes(
             .filter(|s| !s.trim().is_empty())
             .or_else(|| entry.content.as_ref().and_then(|c| c.body.as_deref()))
             .unwrap_or("");
-        let summary = truncate(&strip_html(raw_summary), FeedDefaults::MAX_SUMMARY_LENGTH);
+        let summary = strip_html_truncated(raw_summary, FeedDefaults::MAX_SUMMARY_LENGTH);
 
         let author = entry.authors.first().map(author_name).unwrap_or_default();
 
-        let item = FeedItem::from_raw(source_id, title, &link, summary, published, author, &guid);
+        let item = FeedItem::from_raw(source_id, title, &link, summary, published, author, guid);
 
         if !seen_ids.insert(item.id.clone()) {
             continue;

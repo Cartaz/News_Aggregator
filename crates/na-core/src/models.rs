@@ -1,5 +1,6 @@
 //! Core domain models: `FeedItem` and `FeedSource`.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use jiff::{SignedDuration, Timestamp};
@@ -7,7 +8,8 @@ use url::{ParseError, Url};
 
 use crate::constants::FeedDefaults;
 use crate::item_identity::{
-    canonicalize_url, fallback_identity_key, make_feed_id, make_item_id, strip_tracking_params,
+    canonicalize_url, canonicalize_url_cow, fallback_identity_key, make_feed_id, make_item_id,
+    strip_tracking_params,
 };
 
 /// Single feed article with stable GUID/URL/fallback identity.
@@ -66,6 +68,85 @@ pub struct FeedSource {
     pub http_last_modified: String,
 }
 
+enum ItemMatch {
+    Duplicate,
+    BrandNew,
+    Existing(usize),
+}
+
+#[derive(Default)]
+struct LinkSlot {
+    old_count: usize,
+    new_count: usize,
+    last_old_idx: Option<usize>,
+}
+
+struct LazyFallbackIndex<'a> {
+    by_link: HashMap<Cow<'a, str>, LinkSlot>,
+    previous_by_fallback: HashMap<String, usize>,
+    new_canonical_links: Vec<Cow<'a, str>>,
+}
+
+impl<'a> LazyFallbackIndex<'a> {
+    fn build(old_items: &'a [FeedItem], new_items: &'a [FeedItem], feed_url: &str) -> Self {
+        // Earlier releases stored relative links as they were.
+        let mut parsed_base: Option<Option<Url>> = None;
+        let old_key = |link: &'a str, parsed_base: &mut Option<Option<Url>>| -> Cow<'a, str> {
+            if link.is_empty() {
+                return Cow::Borrowed("");
+            }
+            if link.starts_with("http://") || link.starts_with("https://") {
+                return canonicalize_url_cow(link);
+            }
+            let base = parsed_base.get_or_insert_with(|| Url::parse(feed_url).ok());
+            if let Some(base) = base
+                && Url::parse(link) == Err(ParseError::RelativeUrlWithoutBase)
+                && let Ok(joined) = base.join(link)
+            {
+                return Cow::Owned(canonicalize_url(joined.as_str()));
+            }
+            canonicalize_url_cow(link)
+        };
+
+        let mut by_link: HashMap<Cow<'a, str>, LinkSlot> =
+            HashMap::with_capacity(old_items.len() + new_items.len());
+        let mut previous_by_fallback: HashMap<String, usize> = HashMap::new();
+
+        for (idx, item) in old_items.iter().enumerate() {
+            let canon = old_key(&item.link, &mut parsed_base);
+            let is_empty = canon.is_empty();
+            let slot = by_link.entry(canon).or_default();
+            slot.old_count += 1;
+            if !is_empty {
+                slot.last_old_idx = Some(idx);
+            } else if item.guid.is_empty() {
+                previous_by_fallback
+                    .insert(fallback_identity_key(&item.title, item.published), idx);
+            }
+        }
+
+        let mut new_canonical_links = Vec::with_capacity(new_items.len());
+        for item in new_items {
+            let canon = canonicalize_url_cow(&item.link);
+            by_link.entry(canon.clone()).or_default().new_count += 1;
+            new_canonical_links.push(canon);
+        }
+
+        Self {
+            by_link,
+            previous_by_fallback,
+            new_canonical_links,
+        }
+    }
+}
+
+#[inline]
+fn eq_ignoring_whitespace(a: &str, b: &str) -> bool {
+    a.chars()
+        .filter(|c| !c.is_whitespace())
+        .eq(b.chars().filter(|c| !c.is_whitespace()))
+}
+
 impl FeedSource {
     pub fn new(url: impl Into<String>, title: impl Into<String>) -> Self {
         let url = url.into();
@@ -103,110 +184,150 @@ impl FeedSource {
     where
         I: IntoIterator<Item = FeedItem>,
     {
-        let new_items: Vec<FeedItem> = new_items.into_iter().collect();
-        let mut link_uses: HashMap<String, (usize, usize)> = HashMap::new();
-        // Earlier releases stored relative links as they were.
+        let mut new_items: Vec<FeedItem> = new_items.into_iter().collect();
+
+        // Fast path on initial fetch when no previous items exist.
+        if self.items.is_empty() {
+            let mut seen_ids: HashSet<String> = HashSet::with_capacity(new_items.len());
+            let mut new_list: Vec<FeedItem> = Vec::with_capacity(new_items.len());
+            for item in new_items {
+                if seen_ids.insert(item.id.clone()) {
+                    new_list.push(item);
+                }
+            }
+            let brand_new = new_list.clone();
+            self.items = new_list;
+            self.last_updated = Some(now);
+            self.last_error.clear();
+            return brand_new;
+        }
+
         let feed_url = if self.resolved_feed_url.is_empty() {
-            &self.url
+            self.url.as_str()
         } else {
-            &self.resolved_feed_url
+            self.resolved_feed_url.as_str()
         };
-        let base = Url::parse(feed_url).ok();
-        let absolute = |link: &str| match &base {
-            Some(base) if Url::parse(link) == Err(ParseError::RelativeUrlWithoutBase) => base
-                .join(link)
-                .map_or_else(|_| link.to_string(), |url| url.to_string()),
-            _ => link.to_string(),
-        };
-        let old_key = |item: &FeedItem| match item.link.as_str() {
-            "" => String::new(),
-            link => canonicalize_url(&absolute(link)),
-        };
-        for item in &self.items {
-            link_uses.entry(old_key(item)).or_default().0 += 1;
-        }
-        for item in &new_items {
-            link_uses.entry(canonicalize_url(&item.link)).or_default().1 += 1;
-        }
 
-        let mut previous_by_id: HashMap<&str, &FeedItem> = HashMap::new();
-        let mut previous_by_guid: HashMap<&str, &FeedItem> = HashMap::new();
-        let mut previous_by_link: HashMap<String, &FeedItem> = HashMap::new();
-        let mut previous_by_fallback: HashMap<String, &FeedItem> = HashMap::new();
-
-        for item in &self.items {
-            previous_by_id.insert(item.id.as_str(), item);
-            if !item.guid.is_empty() {
-                previous_by_guid.insert(item.guid.as_str(), item);
-            }
-            let canon = old_key(item);
-            if !canon.is_empty() {
-                previous_by_link.insert(canon, item);
-            } else if item.guid.is_empty() {
-                previous_by_fallback
-                    .insert(fallback_identity_key(&item.title, item.published), item);
-            }
-        }
-
-        let mut new_list: Vec<FeedItem> = Vec::new();
-        let mut brand_new: Vec<FeedItem> = Vec::new();
-        let mut seen_ids: HashSet<String> = HashSet::new();
-
-        for item in new_items {
-            if !seen_ids.insert(item.id.clone()) {
-                continue;
+        let mut has_duplicates = false;
+        let matches: Vec<ItemMatch> = {
+            let mut previous_by_id: HashMap<&str, usize> = HashMap::with_capacity(self.items.len());
+            for (idx, item) in self.items.iter().enumerate() {
+                previous_by_id.insert(item.id.as_str(), idx);
             }
 
-            let canonical_link = canonicalize_url(&item.link);
-            let old = previous_by_id
-                .get(item.id.as_str())
-                .copied()
-                .or_else(|| {
-                    if !item.guid.is_empty() {
-                        previous_by_guid.get(item.guid.as_str()).copied()
-                    } else {
-                        None
+            let mut previous_by_guid: Option<HashMap<&str, usize>> = None;
+            let mut fallback: Option<LazyFallbackIndex<'_>> = None;
+            let mut seen_ids: HashSet<&str> = HashSet::with_capacity(new_items.len());
+            let mut resolutions = Vec::with_capacity(new_items.len());
+
+            for (new_idx, item) in new_items.iter().enumerate() {
+                if !seen_ids.insert(item.id.as_str()) {
+                    has_duplicates = true;
+                    resolutions.push(ItemMatch::Duplicate);
+                    continue;
+                }
+
+                if let Some(&old_idx) = previous_by_id.get(item.id.as_str()) {
+                    resolutions.push(ItemMatch::Existing(old_idx));
+                    continue;
+                }
+
+                // Lazily build GUID lookup on first primary ID miss.
+                if !item.guid.is_empty() {
+                    let by_guid = previous_by_guid.get_or_insert_with(|| {
+                        let mut map = HashMap::with_capacity(self.items.len());
+                        for (idx, old) in self.items.iter().enumerate() {
+                            if !old.guid.is_empty() {
+                                map.insert(old.guid.as_str(), idx);
+                            }
+                        }
+                        map
+                    });
+                    if let Some(&old_idx) = by_guid.get(item.guid.as_str()) {
+                        resolutions.push(ItemMatch::Existing(old_idx));
+                        continue;
                     }
-                })
-                .or_else(|| {
-                    // Different GUIDs on a shared link (changelogs, status pages) are
-                    // different articles. The same article gained, lost or changed its
-                    // GUID only if nothing else tells the two apart.
-                    // Earlier releases dropped fragments and spaced titles differently.
-                    let unshared = link_uses.get(&canonical_link) == Some(&(1, 1));
-                    let letters = |text: &str| text.split_whitespace().collect::<String>();
-                    previous_by_link
-                        .get(&canonical_link)
-                        .copied()
-                        .filter(|old| {
-                            item.guid.is_empty()
-                                || old.guid.is_empty()
-                                || (unshared
-                                    && (!old.link.contains('#') || old.link == item.link)
-                                    && letters(&old.title) == letters(&item.title))
-                        })
-                })
-                .or_else(|| {
-                    if item.guid.is_empty() && canonical_link.is_empty() {
-                        let key = fallback_identity_key(&item.title, item.published);
-                        previous_by_fallback.get(&key).copied()
-                    } else {
-                        None
-                    }
+                }
+
+                // Lazily build canonical link / fallback maps only when an item misses ID & GUID.
+                let fb = fallback.get_or_insert_with(|| {
+                    LazyFallbackIndex::build(&self.items, &new_items, feed_url)
                 });
+                let canonical_link = &fb.new_canonical_links[new_idx];
 
-            if let Some(old_item) = old {
-                let mut updated = item;
-                updated.read = old_item.read;
-                updated.published = updated.published.min(old_item.published);
-                new_list.push(updated);
-            } else {
-                brand_new.push(item.clone());
-                new_list.push(item);
+                let matched = fb
+                    .by_link
+                    .get(canonical_link.as_ref())
+                    .and_then(|slot| {
+                        let old_idx = slot.last_old_idx?;
+                        let old = &self.items[old_idx];
+                        // Different GUIDs on a shared link (changelogs, status pages) are
+                        // different articles. The same article gained, lost or changed its
+                        // GUID only if nothing else tells the two apart.
+                        // Earlier releases dropped fragments and spaced titles differently.
+                        let matches_link = item.guid.is_empty()
+                            || old.guid.is_empty()
+                            || (slot.old_count == 1
+                                && slot.new_count == 1
+                                && (!old.link.contains('#') || old.link == item.link)
+                                && eq_ignoring_whitespace(&old.title, &item.title));
+                        matches_link.then_some(old_idx)
+                    })
+                    .or_else(|| {
+                        if item.guid.is_empty() && canonical_link.is_empty() {
+                            let key = fallback_identity_key(&item.title, item.published);
+                            fb.previous_by_fallback.get(&key).copied()
+                        } else {
+                            None
+                        }
+                    });
+
+                resolutions.push(match matched {
+                    Some(old_idx) => ItemMatch::Existing(old_idx),
+                    None => ItemMatch::BrandNew,
+                });
             }
+
+            resolutions
+        };
+
+        let mut brand_new: Vec<FeedItem> = Vec::new();
+        if !has_duplicates {
+            for (item, resolution) in new_items.iter_mut().zip(matches) {
+                match resolution {
+                    ItemMatch::Existing(old_idx) => {
+                        let old_item = &self.items[old_idx];
+                        item.read = old_item.read;
+                        item.published = item.published.min(old_item.published);
+                    }
+                    ItemMatch::BrandNew => {
+                        brand_new.push(item.clone());
+                    }
+                    ItemMatch::Duplicate => unreachable!(),
+                }
+            }
+            self.items = new_items;
+        } else {
+            let mut new_list: Vec<FeedItem> = Vec::with_capacity(new_items.len());
+            for (item, resolution) in new_items.into_iter().zip(matches) {
+                match resolution {
+                    ItemMatch::Duplicate => {}
+                    ItemMatch::Existing(old_idx) => {
+                        let old_item = &self.items[old_idx];
+                        let mut updated = item;
+                        updated.read = old_item.read;
+                        updated.published = updated.published.min(old_item.published);
+                        new_list.push(updated);
+                    }
+                    ItemMatch::BrandNew => {
+                        brand_new.push(item.clone());
+                        new_list.push(item);
+                    }
+                }
+            }
+            self.items = new_list;
         }
 
-        self.items = new_list;
         self.last_updated = Some(now);
         self.last_error.clear();
         brand_new
