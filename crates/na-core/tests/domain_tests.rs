@@ -14,10 +14,11 @@ use na_core::feed_link_extractor::{
 };
 use na_core::feed_parser::{parse_feed_bytes, strip_html, truncate};
 use na_core::feed_serializer::{
-    deserialize_catalog_str, deserialize_source, parse_iso_datetime, serialize_catalog,
+    deserialize_catalog_reader, deserialize_catalog_str, deserialize_catalog_value,
+    deserialize_source, parse_iso_datetime, serialize_catalog, serialize_catalog_to_writer,
     serialize_source,
 };
-use na_core::item_identity::{canonicalize_url, make_feed_id, make_item_id};
+use na_core::item_identity::{canonicalize_url, format_utc_iso, make_feed_id, make_item_id};
 use na_core::models::{FeedItem, FeedSource};
 use na_core::refresh_state::{RefreshScope, RefreshState};
 use na_core::settings::Settings;
@@ -650,6 +651,278 @@ fn serializer_tolerates_bad_items_naive_dates_and_missing_guid() {
 
     let val = serialize_source(&minimal);
     assert_eq!(val["url"], "https://example.com");
+}
+
+#[test]
+fn streaming_serializer_and_reader_round_trip_and_chunk_boundaries() {
+    struct OneByteInterruptedReader<'a> {
+        bytes: &'a [u8],
+        pos: usize,
+        toggle_eintr: bool,
+    }
+
+    impl std::io::Read for OneByteInterruptedReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.pos >= self.bytes.len() {
+                return Ok(0);
+            }
+            self.toggle_eintr = !self.toggle_eintr;
+            if self.toggle_eintr {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "simulated EINTR",
+                ));
+            }
+            buf[0] = self.bytes[self.pos];
+            self.pos += 1;
+            Ok(1)
+        }
+    }
+
+    let mut s1 = FeedSource::new(
+        "https://example.com/feed.xml",
+        "Feed \"Quoted\" \\ {braces}",
+    );
+    s1.category = "Tech & \"Science\"".to_string();
+    s1.last_updated = Some(ts("2026-11-28T22:57:05.837902Z"));
+    s1.last_error = "line1\nline2\\end".to_string();
+    s1.resolved_feed_url = "https://example.com/atom.xml".to_string();
+    s1.http_etag = "\"abc-123\"".to_string();
+    s1.http_last_modified = "Sat, 28 Nov 2026 22:00:00 GMT".to_string();
+    let sid1 = s1.id();
+    let mut item1 = FeedItem::from_raw(
+        &sid1,
+        "Titolo con \"virgolette\", \\backslash\\, [quadre] e {graffe} — caffè",
+        "https://example.com/art/1",
+        "Sommario con \n a capo e \t tab e \"}\" finto",
+        ts("2024-02-29T23:59:59.000001Z"),
+        "Redazione",
+        "urn:item:1",
+    );
+    item1.read = true;
+    let item2 = FeedItem::from_raw(
+        &sid1,
+        "Unix epoch & pre-1970 check",
+        "https://example.com/art/2",
+        "",
+        ts("1970-01-01T00:00:00Z"),
+        "",
+        "",
+    );
+    let item3 = FeedItem::from_raw(
+        &sid1,
+        "Pre-1970 fallback",
+        "https://example.com/art/3",
+        "",
+        ts("1969-12-31T23:59:59Z"),
+        "",
+        "urn:item:3",
+    );
+    s1.items = vec![item1, item2, item3];
+
+    let mut s2 = FeedSource::new("https://paused.example/rss", "Paused");
+    s2.enabled = false;
+    s2.last_updated = None;
+
+    let catalog = vec![s1, s2];
+
+    let mut streamed_bytes = Vec::new();
+    serialize_catalog_to_writer(&catalog, &mut streamed_bytes).unwrap();
+    let streamed_str = String::from_utf8(streamed_bytes.clone()).unwrap();
+    let direct_str = serialize_catalog(&catalog).unwrap();
+    assert_eq!(streamed_str, direct_str);
+
+    // Timestamps serialized by stack formatter match `format_utc_iso` byte-for-byte.
+    let parsed_val: Value = serde_json::from_str(&streamed_str).unwrap();
+    assert_eq!(
+        parsed_val["sources"][0]["last_updated"].as_str().unwrap(),
+        format_utc_iso(catalog[0].last_updated.unwrap())
+    );
+    for (idx, item) in catalog[0].items.iter().enumerate() {
+        assert_eq!(
+            parsed_val["sources"][0]["items"][idx]["published"]
+                .as_str()
+                .unwrap(),
+            format_utc_iso(item.published)
+        );
+    }
+
+    // Round-trip through reader (normal + 1-byte/EINTR chunked), str, and Value.
+    let (from_reader, w1) = deserialize_catalog_reader(streamed_bytes.as_slice()).unwrap();
+    let (from_1byte, w2) = deserialize_catalog_reader(OneByteInterruptedReader {
+        bytes: &streamed_bytes,
+        pos: 0,
+        toggle_eintr: false,
+    })
+    .unwrap();
+    let (from_str, w3) = deserialize_catalog_str(&streamed_str);
+    let (from_val, w4) = deserialize_catalog_value(&parsed_val);
+
+    assert!(w1.is_empty() && w2.is_empty() && w3.is_empty() && w4.is_empty());
+    assert_eq!(from_reader, catalog);
+    assert_eq!(from_1byte, catalog);
+    assert_eq!(from_str, catalog);
+    assert_eq!(from_val, catalog);
+}
+
+#[test]
+fn streaming_deserializer_matches_dom_on_corruption_unknown_fields_and_key_order() {
+    let cases = [
+        // Non-object root, missing sources, non-list sources
+        r#"[]"#.to_string(),
+        r#"[1, {"a": [2, 3]}]"#.to_string(),
+        r#"null"#.to_string(),
+        r#"{}"#.to_string(),
+        r#"{"extra": {"sources": [1, 2]}, "sources": {"not": "list"}}"#.to_string(),
+        // Unknown root/source/item fields, `items` appearing BEFORE `url`, mixed corrupt entries
+        json!({
+            "schema_version": 99,
+            "nested_meta": {"sources": [{"url": "fake"}], "brace": "}"},
+            "sources": [
+                null,
+                123,
+                [],
+                {"url": "   "},
+                {"url": 42, "items": [{"id": "x"}]},
+                {"url": "https://bad-enabled.example", "enabled": "yes"},
+                {
+                    "items": [
+                        null,
+                        42,
+                        [],
+                        {"id": "", "title": "Empty id", "published": "2026-09-29T10:00:00Z"},
+                        {"id": 123, "title": "Non-string id", "published": "2026-09-29T10:00:00Z"},
+                        {"id": "bad-read", "title": "Bad read", "published": "2026-09-29T10:00:00Z", "read": "true"},
+                        {"id": "bad-date", "title": "Bad date", "published": "not-a-date"},
+                        {"id": "no-title", "published": "2026-09-29T10:00:00Z"},
+                        {
+                            "id": "good-1",
+                            "source_id": "stale-source-id",
+                            "title": "Good item before url",
+                            "published": "2026-09-29T10:15:30",
+                            "unknown_item_field": [1, {"k": "v"}]
+                        }
+                    ],
+                    "last_updated": "not-a-date",
+                    "url": "https://reordered.example/rss.xml",
+                    "unknown_source_field": {"a": 1}
+                },
+                {
+                    "url": "https://bad-items.example/rss.xml",
+                    "last_updated": null,
+                    "items": {"not": "an array"}
+                }
+            ],
+            "trailing_meta": true
+        })
+        .to_string(),
+    ];
+
+    for raw in &cases {
+        let val: Value = serde_json::from_str(raw).unwrap();
+        let (s_reader, w_reader) = deserialize_catalog_reader(raw.as_bytes()).unwrap();
+        let (s_str, w_str) = deserialize_catalog_str(raw);
+        let (s_val, w_val) = deserialize_catalog_value(&val);
+
+        assert_eq!(s_reader, s_str, "sources mismatch for {raw}");
+        assert_eq!(s_reader, s_val, "value sources mismatch for {raw}");
+        assert_eq!(w_reader, w_str, "warnings mismatch for {raw}");
+        assert_eq!(w_reader, w_val, "value warnings mismatch for {raw}");
+    }
+
+    // Verify `items` before `url` fixed up `source_id` to `make_feed_id(url)`.
+    let (sources, warnings) = deserialize_catalog_reader(cases.last().unwrap().as_bytes()).unwrap();
+    assert_eq!(sources.len(), 2);
+    assert_eq!(sources[0].url, "https://reordered.example/rss.xml");
+    assert_eq!(sources[0].title, "https://reordered.example/rss.xml");
+    assert_eq!(sources[0].last_updated, None);
+    assert_eq!(sources[0].items.len(), 1);
+    assert_eq!(sources[0].items[0].source_id, sources[0].id());
+    assert_eq!(sources[0].items[0].guid, "");
+    assert_eq!(sources[1].url, "https://bad-items.example/rss.xml");
+    assert!(sources[1].items.is_empty());
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("Data aggiornamento non valida"))
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("Lista articoli non valida"))
+    );
+}
+
+#[test]
+fn streaming_reader_distinguishes_syntax_errors_from_io_errors() {
+    let bad_inputs: [&[u8]; 8] = [
+        b"",
+        b"   ",
+        b"\xff\xfe",
+        b"{\"sources\":[{\"url\":\"https://a.ex",
+        b"{\"sources\":[{\"url\":\"https://a.ex\"},]}",
+        b"{\"sources\":[],}",
+        b"{\"sources\":[]} trailing",
+        b"{\"sources\":[tru]}",
+    ];
+    for input in bad_inputs {
+        let err = deserialize_catalog_reader(input).unwrap_err();
+        assert!(
+            !err.is_io(),
+            "syntax/EOF error must not be marked IO: {err}"
+        );
+    }
+
+    struct FailingReader;
+    impl std::io::Read for FailingReader {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "simulated EACCES",
+            ))
+        }
+    }
+    let io_err = deserialize_catalog_reader(FailingReader).unwrap_err();
+    assert!(io_err.is_io(), "underlying Read error must be marked IO");
+}
+
+#[test]
+fn parse_iso_datetime_fast_path_and_fallbacks() {
+    for (raw, expected) in [
+        ("2026-11-28T20:00:00+00:00", "2026-11-28T20:00:00Z"),
+        (
+            "2026-11-28T22:57:05.837902+00:00",
+            "2026-11-28T22:57:05.837902Z",
+        ),
+        ("2026-11-28T20:00:00Z", "2026-11-28T20:00:00Z"),
+        ("2026-11-28t20:00:00z", "2026-11-28T20:00:00Z"),
+        ("2026-11-28 20:00:00", "2026-11-28T20:00:00Z"),
+        ("2026-11-28T22:00:00+02:00", "2026-11-28T20:00:00Z"),
+        ("2026-11-28T14:30:00-05:30", "2026-11-28T20:00:00Z"),
+        ("2024-02-29T23:59:59.5Z", "2024-02-29T23:59:59.5Z"),
+        ("1970-01-01T00:00:00+00:00", "1970-01-01T00:00:00Z"),
+        ("1969-12-31T23:59:59.500Z", "1969-12-31T23:59:59.5Z"),
+        ("  2026-09-29T10:15:30  ", "2026-09-29T10:15:30Z"),
+    ] {
+        assert_eq!(parse_iso_datetime(raw).unwrap(), ts(expected), "{raw}");
+    }
+
+    for invalid in [
+        "",
+        "   ",
+        "2026-02-29T00:00:00Z",
+        "2026-13-01T00:00:00Z",
+        "2026-01-01T24:00:00Z",
+        "2026-01-01T00:60:00Z",
+        "2026-01-01T00:00:00+26:00",
+        "2026-01-01T00:00:00.Z",
+        "not-a-date",
+    ] {
+        assert!(
+            parse_iso_datetime(invalid).is_err(),
+            "expected err for {invalid}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

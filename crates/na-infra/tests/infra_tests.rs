@@ -19,7 +19,7 @@ use na_core::feed_link_extractor::icon_cache_key;
 use na_core::models::FeedSource;
 use na_infra::desktop::render_tray_icon_argb32;
 use na_infra::diagnostics::read_log_tail;
-use na_infra::feed_manager::{FeedEvent, FeedManager};
+use na_infra::feed_manager::{FeedEvent, FeedManager, trim_process_memory};
 use na_infra::http::{BoxFuture, FeedRequest, HttpClient, HttpFetchResult};
 use na_infra::paths::AppPaths;
 use na_infra::settings_store::SettingsManager;
@@ -888,4 +888,53 @@ fn data_from_earlier_releases_loads_and_round_trips() {
     assert_eq!(reloaded.get_all()[1].title, "Nuovo nome");
     assert!(corrupt_copies(&paths.data_dir).is_empty());
     assert!(corrupt_copies(&paths.config_dir).is_empty());
+}
+
+#[test]
+fn streaming_atomic_persistence_durability_permissions_and_trim() {
+    let tmp = tempfile::tempdir().unwrap();
+    let nested_feeds = tmp.path().join("nested").join("data").join("feeds.json");
+    let mgr = FeedManager::new(nested_feeds.clone(), MockHttp::from_queue(vec![]));
+
+    // Creates missing parent dirs and persists atomically with 0o600 permissions.
+    let src = mgr
+        .add("https://atomic.example/rss.xml", "Atomic \"Feed\"")
+        .unwrap();
+    mgr.update_feed(&src.id(), "Atomic \"Renamed\"", "Linux", true)
+        .unwrap();
+    assert!(nested_feeds.exists());
+
+    // No leftover temp files in the directory.
+    let parent = nested_feeds.parent().unwrap();
+    let entries: Vec<PathBuf> = fs::read_dir(parent)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(entries, vec![nested_feeds.clone()]);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&nested_feeds).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // Streaming reload matches persisted state identically and leaves zero warnings.
+    let reloaded = FeedManager::new(nested_feeds.clone(), MockHttp::from_queue(vec![]));
+    assert_eq!(reloaded.load_problem(), None);
+    let all = reloaded.get_all();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].title, "Atomic \"Renamed\"");
+    assert_eq!(all[0].category, "Linux");
+    assert!(all[0].enabled);
+
+    // Transactional remove persists atomically without leftover temps.
+    reloaded.remove(&src.id()).unwrap();
+    let empty = FeedManager::new(nested_feeds.clone(), MockHttp::from_queue(vec![]));
+    assert_eq!(empty.load_problem(), None);
+    assert!(empty.get_all().is_empty());
+    assert_eq!(fs::read_dir(parent).unwrap().count(), 1);
+
+    // Explicit trim helper is safe to call repeatedly.
+    trim_process_memory();
 }

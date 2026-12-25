@@ -37,7 +37,7 @@ use na_infra::desktop::{
     TrayCommand, TrayService, create_notifier, notify_new_items, open_external_url,
 };
 use na_infra::diagnostics::read_log_tail;
-use na_infra::feed_manager::{FeedEvent, FeedManager, RefreshAllReport};
+use na_infra::feed_manager::{FeedEvent, FeedManager, RefreshAllReport, trim_process_memory};
 use na_infra::http::ReqwestHttpClient;
 use na_infra::paths::AppPaths;
 use na_infra::settings_store::SettingsManager;
@@ -113,6 +113,7 @@ struct ToastState {
 #[derive(Debug, Clone)]
 pub enum Message {
     WindowOpened(window::Id),
+    WindowClosed(window::Id),
     WindowResized(window::Id, Size),
     CloseRequested(window::Id),
     GeometrySettled(u64),
@@ -355,6 +356,8 @@ impl NewsApp {
         // Without a tray a hidden application could never be shown again.
         if !flags.start_hidden || !app.tray_available() {
             tasks.push(app.open_window());
+        } else {
+            trim_process_memory();
         }
 
         if flags.autostart {
@@ -404,6 +407,7 @@ impl NewsApp {
         if self.main_window == Some(id) {
             self.main_window = None;
         }
+        trim_process_memory();
         window::close(id)
     }
 
@@ -902,6 +906,18 @@ impl NewsApp {
                             true,
                         );
                     }
+                }
+                Task::none()
+            }
+            Message::WindowClosed(id) => {
+                if self.main_window == Some(id) {
+                    self.main_window = None;
+                    self.window_ready = false;
+                }
+                // iced drops UI caches, the window surface, and the wgpu compositor
+                // right before emitting `WindowClosed`; reclaim freed heap pages now.
+                if self.main_window.is_none() {
+                    trim_process_memory();
                 }
                 Task::none()
             }
@@ -1782,6 +1798,7 @@ impl NewsApp {
     pub fn subscription(&self) -> Subscription<Message> {
         let mut subs = vec![
             window::close_requests().map(Message::CloseRequested),
+            window::close_events().map(Message::WindowClosed),
             event::listen_with(|ev, _status, id| match ev {
                 iced::Event::Window(window::Event::Resized(size)) => {
                     Some(Message::WindowResized(id, size))

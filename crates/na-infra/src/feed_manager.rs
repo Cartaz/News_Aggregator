@@ -2,18 +2,18 @@
 //! source epoch staleness protection, and domain events.
 
 use std::collections::{BTreeSet, HashMap};
-use std::fs;
-use std::io::ErrorKind;
-use std::path::PathBuf;
+use std::fs::{self, File};
+use std::io::{BufWriter, ErrorKind, Write};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
 use na_core::constants::FeedDefaults;
 use na_core::error::FeedError;
-use na_core::feed_serializer::{deserialize_catalog_str, serialize_catalog};
+use na_core::feed_serializer::{deserialize_catalog_reader, serialize_catalog_to_writer};
 use na_core::models::{FeedItem, FeedSource, age_cutoff};
-use suite_platform::atomic_write_text;
+use tempfile::NamedTempFile;
 use tokio::sync::{Semaphore, broadcast};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -58,6 +58,18 @@ pub struct RefreshAllReport {
     pub failed: usize,
     pub cancelled: usize,
     pub errors: Vec<String>,
+}
+
+/// Ask glibc's allocator to release free top-of-heap and fragmented pages back
+/// to the operating system. Safe to call from any thread after dropping large
+/// temporary buffers (catalog load, flush snapshots, or closed UI surfaces).
+pub fn trim_process_memory() {
+    #[cfg(target_env = "gnu")]
+    // SAFETY: `malloc_trim(0)` is thread-safe in glibc and releases unused
+    // heap pages without invalidating any live allocations.
+    unsafe {
+        libc::malloc_trim(0);
+    }
 }
 
 /// How long a provisional feed is used before looking for the main one again.
@@ -198,8 +210,8 @@ impl FeedManager {
     /// Load the catalog; a damaged file is copied aside before it can be overwritten.
     /// Returns the problem to report to the user, if any.
     fn load(&mut self) -> Option<String> {
-        let bytes = match fs::read(&self.path) {
-            Ok(bytes) => bytes,
+        let file = match File::open(&self.path) {
+            Ok(file) => file,
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 info!(
                     "File feed non trovato, raccolta vuota: {}",
@@ -216,9 +228,17 @@ impl FeedManager {
                 ));
             }
         };
-        let (sources, warnings) = match std::str::from_utf8(&bytes) {
-            Ok(text) => deserialize_catalog_str(text),
-            Err(err) => (Vec::new(), vec![format!("File feed non UTF-8: {err}")]),
+        let (sources, warnings) = match deserialize_catalog_reader(file) {
+            Ok(parsed) => parsed,
+            Err(err) if err.is_io() => {
+                warn!("File feed non leggibile: {err}");
+                self.read_only = true;
+                return Some(format!(
+                    "{} non è leggibile ({err}): le modifiche non verranno salvate.",
+                    self.path.display()
+                ));
+            }
+            Err(err) => (Vec::new(), vec![format!("JSON feed non valido: {err}")]),
         };
         for w in &warnings {
             warn!("{w}");
@@ -240,6 +260,9 @@ impl FeedManager {
         });
 
         let st = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
+        st.order.reserve(sources.len());
+        st.sources.reserve(sources.len());
+        st.source_epochs.reserve(sources.len());
         for src in sources {
             let id = src.id();
             if !st.sources.contains_key(&id) {
@@ -249,6 +272,7 @@ impl FeedManager {
             st.sources.insert(id.clone(), src);
             st.source_epochs.insert(id, epoch);
         }
+        trim_process_memory();
         problem
     }
 
@@ -257,16 +281,55 @@ impl FeedManager {
         self.load_problem.as_deref()
     }
 
-    fn persist_catalog(&self, catalog: &[FeedSource]) -> Result<(), FeedError> {
+    fn write_catalog_atomic(&self, catalog: &[FeedSource]) -> Result<(), FeedError> {
         if self.read_only {
             return Err(FeedError::Generic(
                 "Il file dei feed non è leggibile e non viene sovrascritto".to_string(),
             ));
         }
-        let json = serialize_catalog(catalog.iter())
+        let parent = match self.path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        fs::create_dir_all(parent)
+            .map_err(|e| FeedError::Generic(format!("Impossibile salvare i feed: {e}")))?;
+
+        let tmp = NamedTempFile::new_in(parent)
+            .map_err(|e| FeedError::Generic(format!("Impossibile salvare i feed: {e}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tmp.as_file()
+                .set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|e| FeedError::Generic(format!("Impossibile salvare i feed: {e}")))?;
+        }
+
+        let mut writer = BufWriter::with_capacity(64 * 1024, tmp);
+        serialize_catalog_to_writer(catalog, &mut writer)
             .map_err(|e| FeedError::Generic(format!("Impossibile serializzare i feed: {e}")))?;
-        atomic_write_text(&self.path, &json)
-            .map_err(|e| FeedError::Generic(format!("Impossibile salvare i feed: {e}")))
+        writer
+            .flush()
+            .map_err(|e| FeedError::Generic(format!("Impossibile salvare i feed: {e}")))?;
+        let tmp = writer.into_inner().map_err(|e| {
+            FeedError::Generic(format!("Impossibile salvare i feed: {}", e.error()))
+        })?;
+        tmp.as_file()
+            .sync_all()
+            .map_err(|e| FeedError::Generic(format!("Impossibile salvare i feed: {e}")))?;
+        tmp.persist(&self.path)
+            .map_err(|e| FeedError::Generic(format!("Impossibile salvare i feed: {}", e.error)))?;
+
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    }
+
+    fn persist_catalog(&self, catalog: Vec<FeedSource>) -> Result<(), FeedError> {
+        let res = self.write_catalog_atomic(&catalog);
+        drop(catalog);
+        trim_process_memory();
+        res
     }
 
     /// Write any pending in-memory changes atomically to disk.
@@ -279,7 +342,7 @@ impl FeedManager {
             }
             (st.dirty_generation, st.ordered_snapshot())
         };
-        self.persist_catalog(&catalog)?;
+        self.persist_catalog(catalog)?;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.persisted_generation = st.persisted_generation.max(generation);
         Ok(())
@@ -348,7 +411,7 @@ impl FeedManager {
         }
 
         let _w = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let (generation, mut candidate, source) = {
+        let (generation, candidate, source) = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.sources.values().any(|s| s.url == normalized) {
                 return Err(FeedError::Duplicate(normalized.to_string()));
@@ -360,9 +423,8 @@ impl FeedManager {
             (st.dirty_generation, cat, source)
         };
 
-        self.persist_catalog(&candidate)?;
         let source_id = source.id();
-        candidate.clear();
+        self.persist_catalog(candidate)?;
 
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -395,7 +457,7 @@ impl FeedManager {
             (st.dirty_generation, cat, removed.url.clone())
         };
 
-        self.persist_catalog(&candidate)?;
+        self.persist_catalog(candidate)?;
 
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -442,7 +504,7 @@ impl FeedManager {
                 src.enabled = enabled;
             }
         }
-        self.persist_catalog(&candidate)?;
+        self.persist_catalog(candidate)?;
 
         let snapshot = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
